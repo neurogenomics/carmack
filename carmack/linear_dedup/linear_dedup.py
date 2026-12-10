@@ -26,6 +26,7 @@ the run's stats without ever contributing a winner.
 """
 
 import logging
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -130,6 +131,7 @@ class LinearDedup:
         reads_missing_as = 0
         eligible_pairs_by_chromosome: dict[str, int] = {}
         pairs_kept_by_chromosome: dict[str, int] = {}
+        multiplicity_counts: Counter[int] = Counter()
         winners: set[str] = set()
 
         # AlignmentFile.mapped/.unmapped are read straight from the BAM index, so this
@@ -140,7 +142,7 @@ class LinearDedup:
 
             for contig in (*input_bam.references, NO_COORDINATE_REGION):
                 contig_label = "no-coordinate reads" if contig == NO_COORDINATE_REGION else contig
-                best_by_key: dict[tuple[str, str, bool, int], tuple[str, float]] = {}
+                best_by_key: dict[tuple[str, str, bool, int], tuple[str, float, int]] = {}
                 contig_eligible = 0
 
                 for read in input_bam.fetch(contig=contig):
@@ -175,8 +177,12 @@ class LinearDedup:
 
                     key = self.fragment_key(read)
                     current = best_by_key.get(key)
-                    if current is None or score > current[1]:
-                        best_by_key[key] = (read.query_name, score)
+                    if current is None:
+                        best_by_key[key] = (read.query_name, score, 1)
+                    elif score > current[1]:
+                        best_by_key[key] = (read.query_name, score, current[2] + 1)
+                    else:
+                        best_by_key[key] = (current[0], current[1], current[2] + 1)
 
                 if contig_eligible or best_by_key:
                     log.info(
@@ -186,7 +192,9 @@ class LinearDedup:
                     )
                 if best_by_key:
                     pairs_kept_by_chromosome[contig] = len(best_by_key)
-                    winners.update(qname for qname, _ in best_by_key.values())
+                    for qname, _score, mult in best_by_key.values():
+                        winners.add(qname)
+                        multiplicity_counts[mult] += 1
                 # best_by_key goes out of scope on the next iteration -- this is the whole
                 # point of scanning contig by contig rather than the whole genome at once.
 
@@ -199,6 +207,7 @@ class LinearDedup:
             reads_missing_as=reads_missing_as,
             eligible_pairs_by_chromosome=eligible_pairs_by_chromosome,
             pairs_kept_by_chromosome=pairs_kept_by_chromosome,
+            molecule_multiplicity_histogram=dict(sorted(multiplicity_counts.items())),
         )
         return winners, stats
 
@@ -258,7 +267,12 @@ class LinearDedup:
         log.info(f"linear-dedup pass 2: wrote {written} records for {len(winners)} winning pairs.")
         return written
 
-    def linear_dedup_reads(self, output_dir: str, prefix: str | None = None) -> LinearDedupStats:
+    def linear_dedup_reads(
+        self,
+        output_dir: str,
+        prefix: str | None = None,
+        histogram_out: str | None = None,
+    ) -> LinearDedupStats:
         """Run both passes end to end and write the coordinate-sorted, indexed output BAM.
 
         The output BAM is written directly in its final form: pass 2 only ever filters
@@ -272,6 +286,8 @@ class LinearDedup:
                 into.
             prefix: Prefix for the generated files (default: derived from
                 the input BAM's filename).
+            histogram_out: Optional path for the pre-dedup molecule multiplicity
+                histogram TSV. Defaults to ``<output_dir>/<prefix>_molecule_histogram.tsv``.
 
         Returns:
             The :class:`LinearDedupStats` resolved by pass 1
@@ -312,6 +328,13 @@ class LinearDedup:
         stats_path = output_path / f"{prefix}.linear_dedup_stats.txt"
         with stats_path.open("w") as report_file:
             report_file.write(stats.get_report())
+
+        hist_path = (
+            Path(histogram_out)
+            if histogram_out is not None
+            else (output_path / f"{prefix}_molecule_histogram.tsv")
+        )
+        hist_path.write_text(stats.format_molecule_histogram_tsv(), encoding="utf-8")
 
         # The chromosome-breakdown payload is None when eligible_pairs_by_chromosome is
         # empty, and the writer skips it rather than emitting an empty chart.

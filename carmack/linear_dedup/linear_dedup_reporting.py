@@ -48,6 +48,7 @@ class LinearDedupStats:
     reads_missing_as: int
     eligible_pairs_by_chromosome: dict[str, int] = field(default_factory=dict)
     pairs_kept_by_chromosome: dict[str, int] = field(default_factory=dict)
+    molecule_multiplicity_histogram: dict[int, int] = field(default_factory=dict)
 
     @staticmethod
     def fraction(numerator: int, denominator: int) -> float:
@@ -61,6 +62,33 @@ class LinearDedupStats:
     def pairs_removed(self) -> int:
         """Return the number of eligible pairs removed as duplicates."""
         return self.eligible_pairs - self.pairs_kept()
+
+    def singleton_molecules(self) -> int:
+        """Return the count of kept molecules observed exactly once (``r = 1``) pre-dedup."""
+        return self.molecule_multiplicity_histogram.get(1, 0)
+
+    def max_multiplicity(self) -> int:
+        """Return the maximum pre-dedup read multiplicity observed for a single molecule."""
+        return max(self.molecule_multiplicity_histogram, default=0)
+
+    def mean_multiplicity(self) -> float:
+        """Return the mean pre-dedup read multiplicity per kept molecule."""
+        return self.fraction(self.eligible_pairs, self.pairs_kept())
+
+    def format_molecule_histogram_tsv(self) -> str:
+        """Render the pre-dedup molecule multiplicity distribution ``(r, n_r)`` as a TSV.
+
+        Row ``r\tn_r`` records that ``n_r`` kept unique molecules (grouped by
+        ``(barcode, chrom, strand, R1 5' cut)``) were observed ``r`` times among
+        eligible read pairs prior to deduplication, satisfying
+        ``sum(n_r) == pairs_kept()`` and ``sum(r * n_r) == eligible_pairs``.
+        """
+        lines = ["multiplicity\tmolecule_count\n"]
+        for mult in sorted(self.molecule_multiplicity_histogram):
+            count = self.molecule_multiplicity_histogram[mult]
+            if count > 0:
+                lines.append(f"{mult}\t{count}\n")
+        return "".join(lines)
 
     def get_report(self) -> str:
         """Render a human-readable, reconciling report of the run.
@@ -108,6 +136,14 @@ class LinearDedupStats:
             f"Missing AS: {self.reads_missing_as} "
             f"({self.fraction(self.reads_missing_as, self.eligible_pairs):.2%})\n"
         )
+        if self.molecule_multiplicity_histogram:
+            singletons = self.singleton_molecules()
+            report += (
+                f"Singleton molecules (r=1): {singletons} "
+                f"({self.fraction(singletons, pairs_kept):.2%})\n"
+            )
+            report += f"Mean molecule multiplicity: {self.mean_multiplicity():.2f}\n"
+            report += f"Max molecule multiplicity: {self.max_multiplicity()}\n"
         return report
 
     def to_mqc_general_stats(self, prefix: str) -> dict[str, object]:

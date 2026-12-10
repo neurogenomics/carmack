@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import ClassVar, Literal
 
-from carmack.barcode.barcode_utils import edit_distance
+from carmack.barcode.barcode_utils import bounded_edit_distance
 from carmack.barcode.extraction_dataclasses import BarcodeMatchAttempt
 from carmack.chemistry.chemistry_base import ChemistryBase
 from carmack.chemistry.read_component import ReadComponent, ReadComponentType
@@ -69,7 +69,9 @@ def best_window(
 
         # Only iterate window lengths within feasible range
         for win_len in range(min_len, max_len_at_start + 1):
-            dist = edit_distance(read[start : start + win_len], entry, "N", True)
+            dist = bounded_edit_distance(
+                read[start : start + win_len], entry, max_errors, "N", True
+            )
             best_dist = min(best_dist, dist)
 
             if dist > max_errors:
@@ -170,7 +172,6 @@ class MatcherBase(ABC):
             itself. Changing either would move existing barcode calls, so the divergence is
             recorded here rather than reconciled.
         """
-        pass
 
     # Helper funcs
     def check_read_len(self, read: str) -> bool:
@@ -332,12 +333,10 @@ class MatcherBase(ABC):
                 and spacer_component.verify
             ):
                 spacer_seq = None
-                if loc == "upstream":
-                    if match_idx[0] >= spacer_component.length:
-                        spacer_seq = read[match_idx[0] - spacer_component.length : match_idx[0]]
-                elif loc == "downstream":
-                    if len(read) - match_idx[1] >= spacer_component.length:
-                        spacer_seq = read[match_idx[1] : match_idx[1] + spacer_component.length]
+                if loc == "upstream" and match_idx[0] >= spacer_component.length:
+                    spacer_seq = read[match_idx[0] - spacer_component.length : match_idx[0]]
+                elif loc == "downstream" and len(read) - match_idx[1] >= spacer_component.length:
+                    spacer_seq = read[match_idx[1] : match_idx[1] + spacer_component.length]
 
                 if spacer_seq is not None and spacer_seq == spacer_component.sequence:
                     return (

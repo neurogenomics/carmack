@@ -165,19 +165,50 @@ def extract_barcodes(fastq, chemistry, output_dir, prefix, cpu_count, fast):
 @click.option("-c", "--chemistry", required=True, type=str, help="Chemistry name for UMI layout")
 @click.option("-o", "--output_dir", required=False, type=click.Path(exists=True), default=".", help="Output directory to save generated files")
 @click.option("-p", "--prefix", required=False, type=str, default=None, show_default=True, help="Prefix for generated files")
-def extract_umis(r1_annotated_fastq, chemistry, output_dir, prefix):
+@click.option("--min-umi-length", required=False, type=int, default=None, help="Optional minimum observed UMI length for anchor-aware oligo indel rescue.")
+@click.option("--max-umi-length", required=False, type=int, default=None, help="Optional maximum observed UMI length for anchor-aware oligo indel rescue.")
+@click.option("--canonical-umi-length", required=False, type=int, default=None, help="Optional canonical output UMI width when normalizing variable-length UMIs.")
+@click.option("--right-anchor-motif", required=False, type=str, default=None, help="Optional downstream adapter/ME sequence motif used for variable-length UMI boundary detection.")
+@click.option("--max-anchor-errors", required=False, type=int, default=None, help="Maximum substitutions allowed when matching --right-anchor-motif.")
+def extract_umis(
+    r1_annotated_fastq,
+    chemistry,
+    output_dir,
+    prefix,
+    min_umi_length,
+    max_umi_length,
+    canonical_umi_length,
+    right_anchor_motif,
+    max_anchor_errors,
+):
     """
     Extract fixed-length UMIs from an annotated R1 FASTQ.
 
     The UMI is the fixed number of bases the chemistry declares, taken immediately after its left
     anchor (BC1, whose position is read from the header), and annotated onto the read with UMI and
-    UMI_POS tags. Nothing is searched for and nothing is corrected, so a read is skipped only when its anchor was
-    never recorded or when the read ends before the UMI does. The stats report carries the anchor
-    homopolymer run length observed just after the UMI, as a check that the layout is holding.
+    UMI_POS tags. When optional --min-umi-length/--max-umi-length bounds are supplied, anchor-aware
+    variable-length UMI indel rescue locates the downstream anchor and normalizes emitted UMI tags
+    to canonical fixed width while reporting retention telemetry.
     """
 
     log.info("Extracting UMIs from annotated FASTQ file...")
-    extractor = UmiExtractor(r1_annotated_fastq, chemistry)
+    umi_kwargs = {}
+    if min_umi_length is not None:
+        umi_kwargs["min_umi_length"] = min_umi_length
+    if max_umi_length is not None:
+        umi_kwargs["max_umi_length"] = max_umi_length
+    if canonical_umi_length is not None:
+        umi_kwargs["canonical_umi_length"] = canonical_umi_length
+    if right_anchor_motif is not None:
+        umi_kwargs["right_anchor_motif"] = right_anchor_motif
+    if max_anchor_errors is not None:
+        umi_kwargs["max_anchor_errors"] = max_anchor_errors
+
+    extractor = (
+        UmiExtractor(r1_annotated_fastq, chemistry, **umi_kwargs)
+        if umi_kwargs
+        else UmiExtractor(r1_annotated_fastq, chemistry)
+    )
     extractor.extract_umis(output_dir, prefix)
 
 
@@ -359,21 +390,25 @@ def call_cells(bed, bam, bai, force_n, min_overlap, visualise, output_dir, prefi
 @click.option("-o", "--output_dir", required=False, type=click.Path(exists=True), default=".", help="Output directory to save generated files")
 @click.option("-p", "--prefix", required=False, type=str, default=None, show_default=True, help="Prefix for generated files")
 @click.option("-b", "--barcode_tag", required=False, type=str, default="CB", show_default=True, help="Tag carrying the cell barcode used to group reads into duplicate groups")
-def linear_dedup(bam, bai, output_dir, prefix, barcode_tag):
+@click.option("--histogram-out", required=False, type=click.Path(), default=None, help="Optional path for the pre-dedup molecule multiplicity histogram TSV")
+def linear_dedup(bam, bai, output_dir, prefix, barcode_tag, histogram_out):
     """
     Deduplicate aligned BAM reads by position and score, for chemistries with no UMI to key on.
 
     Reads are grouped by cell barcode, chromosome and strand-aware fragment position, and only the
     single highest-scoring read pair per group (by AS tag) is kept. The barcode tag to group on is
     configurable, and defaults to CB. A coordinate-sorted, indexed output BAM is written alongside a
-    stats report to the output directory.
+    stats report and a pre-dedup molecule multiplicity histogram TSV to the output directory.
     """
     if bai is None:
         bai = get_bai(bam)
 
     log.info("Deduplicating reads by position and score...")
     linear_dedup_engine = LinearDedup(bam, bai, barcode_tag=barcode_tag)
-    linear_dedup_engine.linear_dedup_reads(output_dir, prefix)
+    if histogram_out is not None:
+        linear_dedup_engine.linear_dedup_reads(output_dir, prefix, histogram_out=histogram_out)
+    else:
+        linear_dedup_engine.linear_dedup_reads(output_dir, prefix)
 
 
 # Main script is being run - launch the CLI

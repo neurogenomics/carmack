@@ -241,7 +241,12 @@ class TestSubprocessStreamReadFailure(unittest.TestCase):
         """Test abandoning a truncated read stream is not reported either"""
         filename = os.path.join(tmp_path, "truncated.gz")
         healthy = gzip_bytes(SMALL_READ_TEXT)
-        Path(filename).write_bytes(healthy[: int(len(healthy) * TRUNCATION_FRACTION)])
+        # Prepend a complete small member so BSD/macOS gzip flushes at least
+        # EARLY_CLOSE_LINES before aborting on the truncated member, while the
+        # combined output still fits inside the 64 KiB pipe buffer.
+        Path(filename).write_bytes(
+            healthy + healthy[: int(len(healthy) * TRUNCATION_FRACTION)]
+        )
 
         stream = SubprocessStream(["gzip", "-c", "-d", filename], mode="r")
         lines = read_lines(stream, limit=EARLY_CLOSE_LINES)
