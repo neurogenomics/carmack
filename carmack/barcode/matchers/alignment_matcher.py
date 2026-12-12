@@ -1,9 +1,14 @@
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
 
 from Bio.Align import PairwiseAligner
 from Bio.Align.substitution_matrices import Array
 
+from carmack.barcode.barcode_utils import (
+    has_bounded_substring_match_precomputed,
+    precompute_myers_masks,
+)
 from carmack.barcode.extraction_dataclasses import BarcodeMatchAttempt, MatchMethod
 from carmack.barcode.matchers.matcher_base import MatcherBase, best_window
 from carmack.chemistry.chemistry_base import ChemistryBase
@@ -104,6 +109,16 @@ class AlignmentMatcher(MatcherBase):
         self.max_errors = max_errors
         self.score_threshold = self.compute_score_threshold()
         self.aligner = self.build_aligner()
+        self._sorted_whitelist: tuple[str, ...] = tuple(sorted(self.whitelist_set))
+        self._max_bc_len: int = max((len(bc) for bc in self._sorted_whitelist), default=0)
+        self._sanitised_whitelist: dict[str, str] = {
+            bc: self.sanitise_sequence(bc) for bc in self._sorted_whitelist
+        }
+        (
+            self._pigeonhole_index,
+            self._myers_masks,
+            self._unindexed_barcodes,
+        ) = self._build_pigeonhole_filter()
 
         log.debug(
             f"AlignmentMatcher initialized for {self.component.name} with max_errors={self.max_errors}, {len(whitelist)} barcodes, score_threshold={self.score_threshold}"
@@ -119,9 +134,7 @@ class AlignmentMatcher(MatcherBase):
         mat = Array(ALPHABETS, dims=2, dtype=float)
         for c1 in ALPHABETS:
             for c2 in ALPHABETS:
-                if c1 == "N" or c2 == "N":
-                    mat[c1, c2] = MATCH_SCORE
-                elif c1 == c2:
+                if c1 == "N" or c2 == "N" or c1 == c2:
                     mat[c1, c2] = MATCH_SCORE
                 else:
                     mat[c1, c2] = MISMATCH_SCORE
@@ -187,6 +200,58 @@ class AlignmentMatcher(MatcherBase):
         )
         return float(perfect_score - max_errors * max_penalty_per_error)
 
+    @staticmethod
+    def _is_pure_acgt(sequence: str) -> bool:
+        """Return True when ``sequence`` contains only standard A/C/G/T bases."""
+        return (
+            len(sequence)
+            == sequence.count("A")
+            + sequence.count("C")
+            + sequence.count("G")
+            + sequence.count("T")
+        )
+
+    def _build_pigeonhole_filter(
+        self,
+    ) -> tuple[dict[int, dict[str, list[str]]], dict[str, dict[str, int]], tuple[str, ...]]:
+        """Build an exact Pigeonhole disjoint-block + Myers mask index over the whitelist.
+
+        Partitioning a pure-ACGT barcode of length ``L >= max_errors + 1`` into
+        ``max_errors + 1`` disjoint contiguous blocks guarantees that any pure-ACGT
+        read window within ``max_errors`` Levenshtein edits preserves at least one
+        block verbatim. Barcodes containing wildcards or shorter than ``max_errors + 1``
+        are placed in ``unindexed`` so they are always evaluated.
+        """
+        n_blocks = self.max_errors + 1
+        index: dict[int, dict[str, list[str]]] = {}
+        masks: dict[str, dict[str, int]] = {}
+        unindexed: list[str] = []
+
+        if n_blocks <= 0:
+            return {}, {}, self._sorted_whitelist
+
+        for bc in self._sorted_whitelist:
+            bc_len = len(bc)
+            if bc_len < n_blocks or not self._is_pure_acgt(bc):
+                unindexed.append(bc)
+                continue
+
+            masks[bc] = precompute_myers_masks(bc)
+            base_block_len, remainder = divmod(bc_len, n_blocks)
+            pos = 0
+            for block_idx in range(n_blocks):
+                blk_len = base_block_len + (1 if block_idx >= n_blocks - remainder else 0)
+                blk = bc[pos : pos + blk_len]
+                pos += blk_len
+                by_len = index.get(blk_len)
+                if by_len is None:
+                    by_len = defaultdict(list)
+                    index[blk_len] = by_len
+                by_len[blk].append(bc)
+
+        plain_index = {blk_len: dict(by_len) for blk_len, by_len in index.items()}
+        return plain_index, masks, tuple(unindexed)
+
     def sanitise_sequence(self, sequence: str) -> str:
         """
         Replace characters not in the ACGTN alphabet with N.
@@ -200,7 +265,14 @@ class AlignmentMatcher(MatcherBase):
         Returns:
             Sanitised sequence with only ACGTN characters
         """
-        if all(c in VALID_BASES for c in sequence):
+        if (
+            len(sequence)
+            == sequence.count("A")
+            + sequence.count("C")
+            + sequence.count("G")
+            + sequence.count("T")
+            + sequence.count("N")
+        ):
             return sequence
         return "".join(c if c in VALID_BASES else "N" for c in sequence)
 
@@ -244,7 +316,10 @@ class AlignmentMatcher(MatcherBase):
         """
         if log.isEnabledFor(logging.DEBUG):
             log.debug(f"Aligning sequences: '{seq1}' vs '{seq2}'")
-        alignments = self.aligner.align(self.sanitise_sequence(seq1), self.sanitise_sequence(seq2))
+        sanitised_seq2 = self._sanitised_whitelist.get(seq2)
+        if sanitised_seq2 is None or type(self).sanitise_sequence is not AlignmentMatcher.sanitise_sequence:
+            sanitised_seq2 = self.sanitise_sequence(seq2)
+        alignments = self.aligner.align(self.sanitise_sequence(seq1), sanitised_seq2)
         if log.isEnabledFor(logging.DEBUG):
             log.debug(f"Found {len(alignments)} alignments, {alignments}")
 
@@ -307,7 +382,47 @@ class AlignmentMatcher(MatcherBase):
         bc_len = self.component.length
         candidates: list[AlignmentCandidate] = []
 
-        for bc in self.whitelist_set:
+        # Exact Pigeonhole + Myers semi-global pre-filter when standard aligner is active
+        # and the extended read region contains only standard ACGT bases (no wildcards).
+        entries_to_align: tuple[str, ...] | list[str] = self._sorted_whitelist
+        if (
+            self._pigeonhole_index
+            and type(self).align_seqs is AlignmentMatcher.align_seqs
+            and isinstance(self.aligner, PairwiseAligner)
+            and not log.isEnabledFor(logging.DEBUG)
+        ):
+            ext_hi = min(len(read), hi + self._max_bc_len + 2 * self.max_errors)
+            ext_region = read[lo:ext_hi]
+            if self._is_pure_acgt(ext_region):
+                seeded: set[str] = set()
+                ext_len = len(ext_region)
+                for blk_len, table in self._pigeonhole_index.items():
+                    for pos in range(ext_len - blk_len + 1):
+                        hits = table.get(ext_region[pos : pos + blk_len])
+                        if hits is not None:
+                            seeded.update(hits)
+
+                if not seeded and not self._unindexed_barcodes:
+                    return []
+
+                myers_masks = self._myers_masks
+                max_err = self.max_errors
+                unindexed_set = set(self._unindexed_barcodes)
+                entries_to_align = [
+                    bc
+                    for bc in self._sorted_whitelist
+                    if bc in unindexed_set
+                    or (
+                        bc in seeded
+                        and has_bounded_substring_match_precomputed(
+                            ext_region, myers_masks[bc], len(bc), max_err
+                        )
+                    )
+                ]
+                if not entries_to_align:
+                    return []
+
+        for bc in entries_to_align:
             alignment = self.align_seqs(window, bc)
             if alignment is None:
                 continue

@@ -251,10 +251,12 @@ class ScrnaWriter:
                 value tag or ``*_POS`` tag.
         """
         umi_start = self.read_span(ann, self.umi_position_key)[0]
-        FastqFile.write_read(r1_stream, ann.read_id, r1_seq[cut:], r1_qual[cut:])
-
-        r2_read_id = ReadAnnotation.parse(r2_name).read_id
-        FastqFile.write_read(r2_stream, r2_read_id, r2_seq, r2_qual)
+        umi_value = self.read_value(ann, self.umi.name)
+        if len(umi_value) != self.umi.length:
+            raise ValueError(
+                f"Read '{ann.read_id}' carries variable-length UMI '{umi_value}' ({len(umi_value)} bp), "
+                f"whereas STARsolo barcodes FASTQ layout requires fixed {self.umi.length} bp"
+            )
 
         barcode_values: dict[str, str] = {}
         quality_parts: list[str] = []
@@ -263,11 +265,15 @@ class ScrnaWriter:
             start = self.read_span(ann, comp.position_key)[0]
             quality_parts.append(r1_qual[start : start + comp.length])
 
+        FastqFile.write_read(r1_stream, ann.read_id, r1_seq[cut:], r1_qual[cut:])
+
+        r2_read_id = ReadAnnotation.parse(r2_name).read_id
+        FastqFile.write_read(r2_stream, r2_read_id, r2_seq, r2_qual)
+
         # The UMI's span is read by this method for this quality window alone, since
         # the R1 cut above arrives precomputed and nothing else here needs it. Appending
         # the window after every barcode segment is what keeps the UMI last, in
         # read-structure order.
-        umi_value = self.read_value(ann, self.umi.name)
         quality_parts.append(r1_qual[umi_start : umi_start + self.umi.length])
 
         barcodes_seq = self.chemistry.construct_full_barcode(barcode_values) + umi_value

@@ -45,6 +45,45 @@ class UmiExtractionStats:
     umi_length: int
     homopolymer_base: str | None = None
     homopolymer_run_counts: dict[int, int] = field(default_factory=dict)
+    min_umi_length: int | None = None
+    max_umi_length: int | None = None
+    unmatched_right_anchor: int = 0
+    observed_length_counts: dict[int, int] = field(default_factory=dict)
+
+    @property
+    def is_variable_length(self) -> bool:
+        """Return whether variable-length anchor-aware UMI rescue was active."""
+        return (
+            self.min_umi_length is not None
+            and self.max_umi_length is not None
+            and self.min_umi_length != self.max_umi_length
+        )
+
+    @property
+    def canonical_count(self) -> int:
+        """Return the number of accepted reads observed at canonical ``umi_length``."""
+        if not self.observed_length_counts:
+            return self.accepted
+        return self.observed_length_counts.get(self.umi_length, 0)
+
+    @property
+    def indel_rescued_count(self) -> int:
+        """Return the number of accepted reads rescued from non-canonical indel lengths."""
+        return sum(
+            count
+            for length, count in self.observed_length_counts.items()
+            if length != self.umi_length
+        )
+
+    @property
+    def prealignment_retention_rate(self) -> float:
+        """Return the fraction of total reads retained with a valid UMI prior to alignment."""
+        return self.fraction(self.accepted, self.total_reads)
+
+    @property
+    def indel_rescue_fraction(self) -> float:
+        """Return the fraction of accepted UMIs rescued from oligo synthesis indels."""
+        return self.fraction(self.indel_rescued_count, self.accepted)
 
     @staticmethod
     def fraction(numerator: int, denominator: int) -> float:
@@ -76,22 +115,49 @@ class UmiExtractionStats:
             f"Rejected (truncated): {self.truncated} "
             f"({self.fraction(self.truncated, self.total_reads):.2%})\n"
         )
+        if self.is_variable_length or self.unmatched_right_anchor > 0:
+            report += (
+                f"Rejected (unmatched_right_anchor): {self.unmatched_right_anchor} "
+                f"({self.fraction(self.unmatched_right_anchor, self.total_reads):.2%})\n"
+            )
+        if self.is_variable_length or self.observed_length_counts:
+            report += self.retention_telemetry_section()
         if self.homopolymer_run_counts:
             report += self.anchor_run_section()
         return report
 
     def length_note(self) -> str:
-        """Render the note explaining why no UMI length distribution is reported.
-
-        The UMI is a fixed slice, so its length is asserted rather than measured
-        and a distribution over it would be a single bin at 100%. Stating the
-        constant here says the same thing honestly, and pre-empts a reader
-        looking for the distribution an earlier version of this report carried.
-        """
+        """Render the note describing fixed-width or variable-length UMI extraction."""
+        if self.is_variable_length:
+            return (
+                f"# Variable-length anchor-aware UMI extraction: observed lengths "
+                f"{self.min_umi_length}..{self.max_umi_length} bases preserved raw "
+                f"(nominal {self.umi_length} bases).\n"
+            )
         return (
             f"# The UMI is the fixed {self.umi_length} bases following the left anchor, so its\n"
             "# length is not a measurement and no length distribution is reported.\n"
         )
+
+    def retention_telemetry_section(self) -> str:
+        """Render pre-alignment retention and per-length indel rescue telemetry."""
+        section = "\n# Pre-Alignment UMI Retention & Indel Rescue Telemetry\n"
+        section += (
+            f"Pre-alignment retention: {self.accepted}/{self.total_reads} "
+            f"({self.prealignment_retention_rate:.2%})\n"
+        )
+        section += (
+            f"Canonical ({self.umi_length} bp) molecules retained: {self.canonical_count} "
+            f"({self.fraction(self.canonical_count, self.accepted):.2%})\n"
+        )
+        section += (
+            f"Indel-rescued non-canonical molecules: {self.indel_rescued_count} "
+            f"({self.indel_rescue_fraction:.2%})\n"
+        )
+        for length in sorted(self.observed_length_counts):
+            count = self.observed_length_counts[length]
+            section += f"\t{length}\t{count} ({self.fraction(count, self.accepted):.2%})\n"
+        return section
 
     def anchor_run_section(self) -> str:
         """Render the anchor homopolymer run-length distribution.

@@ -26,6 +26,7 @@ out of step even though only one of them ever crosses into a worker.
 """
 
 import json
+import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
@@ -44,6 +45,7 @@ from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
 from carmack.parallel import map_batches_in_order
 from carmack.prepare_reads.insert_locator import insert_not_sequenced, insert_start
+from carmack.prepare_reads.polyg_qc import is_polyg_dark_cycle_read
 from carmack.prepare_reads.prepare_reporting import PrepareCounts, PrepareStats
 from carmack.prepare_reads.scrna_writer import ScrnaWriter
 from carmack.prepare_reads.sctip_writer import (
@@ -52,6 +54,8 @@ from carmack.prepare_reads.sctip_writer import (
     write_sctip_read,
 )
 from carmack.utils import get_prefix, progress_bar
+
+log = logging.getLogger(__name__)
 
 # Restated rather than imported: this stage's own saturation point has not been
 # independently measured, so these are mirrored from assign-targets's measured values as
@@ -440,6 +444,8 @@ class ReadPreparer:
                 for outcomes, batch_counts in results:
                     r2_batch = r2_sidecar.popleft()
                     for outcome, r2_read in zip(outcomes, r2_batch, strict=True):
+                        if is_polyg_dark_cycle_read(r2_read[1]):
+                            counts.r2_polyg_dark_cycle_reads += 1
                         if outcome is None:
                             # Dropped reads keep their slot so this batch's outcomes stay
                             # index-for-index with the R2 half held in the sidecar.
@@ -473,6 +479,14 @@ class ReadPreparer:
                     pbar.update(task, advance=batch_counts.total)
 
         stats = counts.to_stats()
+        if stats.r2_polyg_dark_cycle_reads > 0:
+            pct_polyg = PrepareStats.fraction(
+                stats.r2_polyg_dark_cycle_reads, stats.total_reads
+            )
+            log.warning(
+                f"Detected {stats.r2_polyg_dark_cycle_reads}/{stats.total_reads} "
+                f"({pct_polyg:.2%}) Phred-independent R2 poly-G dark-cycle reads (>=80% G)."
+            )
 
         with (output_path / f"{prefix}.prepare_stats.txt").open("w") as report_file:
             report_file.write(stats.get_report())

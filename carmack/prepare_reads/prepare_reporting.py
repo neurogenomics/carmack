@@ -50,6 +50,7 @@ class PrepareStats:
     unmatched_written: int
     target_written: dict[str, int]
     insert_not_sequenced: int
+    r2_polyg_dark_cycle_reads: int = 0
 
     @staticmethod
     def fraction(numerator: int, denominator: int) -> float:
@@ -97,6 +98,11 @@ class PrepareStats:
             f"Rejected (insert_not_sequenced): {self.insert_not_sequenced} "
             f"({self.fraction(self.insert_not_sequenced, self.total_reads):.2%})\n"
         )
+        if self.r2_polyg_dark_cycle_reads > 0:
+            report += (
+                f"R2 poly-G dark-cycle reads (>=80% G): {self.r2_polyg_dark_cycle_reads} "
+                f"({self.fraction(self.r2_polyg_dark_cycle_reads, self.total_reads):.2%})\n"
+            )
         report += self.target_section()
         return report
 
@@ -375,6 +381,7 @@ class PrepareCounts:
     unmatched: int = 0
     insert_not_sequenced: int = 0
     target_counts: Counter[str] = field(default_factory=Counter)
+    r2_polyg_dark_cycle_reads: int = 0
 
     def add(self, other: "PrepareCounts") -> None:
         """Fold another batch's tallies into these, in place.
@@ -386,6 +393,7 @@ class PrepareCounts:
         self.total += other.total
         self.unmatched += other.unmatched
         self.insert_not_sequenced += other.insert_not_sequenced
+        self.r2_polyg_dark_cycle_reads += other.r2_polyg_dark_cycle_reads
         # Counter.update ADDS counts, where dict.update would overwrite them.
         # Overwriting would silently lose every count an earlier batch
         # recorded for a key a later batch also saw, leaving only the last
@@ -407,4 +415,5 @@ class PrepareCounts:
             unmatched_written=self.unmatched,
             target_written=dict(self.target_counts),
             insert_not_sequenced=self.insert_not_sequenced,
+            r2_polyg_dark_cycle_reads=self.r2_polyg_dark_cycle_reads,
         )

@@ -43,6 +43,121 @@ from carmack.utils import get_prefix, homopolymer_run_length
 log = logging.getLogger(__name__)
 
 
+def _reject_colliding_fixed_width_projection() -> None:
+    """Reject lossy fixed-width padding/truncation of variable-length UMIs."""
+    raise ValueError(
+        "Fixed-width padding/truncation of variable-length UMIs causes 4-to-1 molecule collisions "
+        "(e.g. 11-nt X, 12-nt XC, and 13-nt XCA/XCT). Preserve raw observed UMI sequences and "
+        "deduplicate with carmack.umi.umi_dedup.cluster_variable_length_umis."
+    )
+
+
+def _anchor_substitution_distance(
+    seq: str,
+    start: int,
+    motif: str,
+    max_errors: int,
+) -> int | None:
+    """Return ungapped substitution distance to ``motif`` at ``seq[start:]``, or None.
+
+    Treats ``N`` in the read as a zero-cost wildcard and requires at least
+    ``min(len(motif), max(4, len(motif) - max_errors))`` bases of motif overlap
+    before the end of the read. Ungapped matching ensures an indel inside the
+    upstream UMI shifts ``start`` cleanly rather than being absorbed as a leading
+    gap inside the downstream anchor motif.
+    """
+    avail = len(seq) - start
+    motif_len = len(motif)
+    min_overlap = min(motif_len, max(4, motif_len - max_errors))
+    if avail < min_overlap:
+        return None
+
+    cmp_len = min(motif_len, avail)
+    errors = 0
+    for idx in range(cmp_len):
+        ch = seq[start + idx]
+        if ch != motif[idx] and ch != "N":
+            errors += 1
+            if errors > max_errors:
+                return None
+    return errors
+
+
+def locate_variable_umi_end(
+    seq: str,
+    umi_start: int,
+    min_umi_length: int,
+    max_umi_length: int,
+    canonical_length: int,
+    *,
+    right_anchor_motif: str | None = None,
+    max_anchor_errors: int = 2,
+    anchor_base: str | None = None,
+    anchor_min_run: int = 3,
+) -> int | None:
+    """Locate the 3' end coordinate of a variable-length UMI in ``seq``.
+
+    Evaluates candidate UMI lengths ``L`` in ``[min_umi_length, max_umi_length]``
+    against the downstream anchor (either an explicit adapter/Tn5 ME motif or a
+    homopolymer tract). Ties in anchor match quality break toward
+    ``canonical_length`` first so canonical molecules suffer zero displacement.
+
+    Args:
+        seq: Full R1 sequence.
+        umi_start: 0-based start coordinate of the UMI.
+        min_umi_length: Minimum allowed UMI length.
+        max_umi_length: Maximum allowed UMI length.
+        canonical_length: Nominal UMI width preferred on tie-break.
+        right_anchor_motif: Downstream primer/adapter sequence (e.g. Tn5 ME).
+        max_anchor_errors: Maximum substitutions tolerated in ``right_anchor_motif``.
+        anchor_base: Downstream homopolymer base when anchoring on a homopolymer.
+        anchor_min_run: Minimum homopolymer run required when anchoring on ``anchor_base``.
+
+    Returns:
+        Exclusive 0-based ``umi_end`` coordinate in ``seq``, or ``None`` when no
+        candidate length presents a valid downstream anchor.
+    """
+    max_feasible_len = min(max_umi_length, len(seq) - umi_start)
+    if max_feasible_len < min_umi_length:
+        return None
+
+    if right_anchor_motif is not None:
+        best_rank: tuple[int, int, int] | None = None
+        best_end: int | None = None
+        for cand_len in range(min_umi_length, max_feasible_len + 1):
+            cand_end = umi_start + cand_len
+            dist = _anchor_substitution_distance(
+                seq, cand_end, right_anchor_motif, max_anchor_errors
+            )
+            if dist is None:
+                continue
+            rank = (dist, abs(cand_len - canonical_length), cand_len)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_end = cand_end
+        return best_end
+
+    if anchor_base is not None:
+        # Prefer canonical length when a valid homopolymer tract begins cleanly there,
+        # otherwise take the closest boundary presenting >= anchor_min_run anchor bases.
+        best_rank_hp: tuple[int, int] | None = None
+        best_end_hp: int | None = None
+        for cand_len in range(min_umi_length, max_feasible_len + 1):
+            cand_end = umi_start + cand_len
+            run_len = homopolymer_run_length(seq, cand_end, anchor_base)
+            if run_len < anchor_min_run:
+                continue
+            # Prefer boundaries where the preceding UMI base is not already inside the run.
+            inside_run_penalty = 1 if (cand_end > umi_start and seq[cand_end - 1] == anchor_base) else 0
+            rank_hp = (inside_run_penalty, abs(cand_len - canonical_length))
+            if best_rank_hp is None or rank_hp < best_rank_hp:
+                best_rank_hp = rank_hp
+                best_end_hp = cand_end
+        return best_end_hp
+
+    return None
+
+
 class UmiExtractor:
     """Extracts fixed-length UMIs from an annotated R1 FASTQ using its chemistry.
 
@@ -52,17 +167,39 @@ class UmiExtractor:
     stats report.
     """
 
-    def __init__(self, fastq_file: str, chemistry_name: str) -> None:
+    def __init__(
+        self,
+        fastq_file: str,
+        chemistry_name: str,
+        *,
+        min_umi_length: int | None = None,
+        max_umi_length: int | None = None,
+        canonical_umi_length: int | None = None,
+        right_anchor_motif: str | None = None,
+        max_anchor_errors: int = 2,
+        preserve_raw_umi: bool = True,
+    ) -> None:
         """Resolve the chemistry and derive the UMI extraction parameters.
 
         Args:
             fastq_file: Path to the annotated R1 FASTQ (produced by barcode
                 extraction, carrying the anchor's position tag).
             chemistry_name: Name of the chemistry describing the read layout.
+            min_umi_length: Optional minimum observed UMI length for anchor-aware
+                pre-IVT oligo indel rescue (e.g. ``10``). Defaults to fixed width.
+            max_umi_length: Optional maximum observed UMI length for anchor-aware
+                pre-IVT oligo indel rescue (e.g. ``13``). Defaults to fixed width.
+            canonical_umi_length: Target fixed UMI tag width after deterministic
+                normalization (defaults to ``umi.length``, e.g. ``12``).
+            right_anchor_motif: Optional downstream adapter/Tn5 ME sequence motif
+                used to locate variable-length UMI boundaries.
+            max_anchor_errors: Maximum substitutions tolerated when matching
+                ``right_anchor_motif``.
 
         Raises:
             ValueError: If the chemistry is unknown, declares no UMI component,
-                or places no recorded anchor 5' of that UMI at a fixed distance.
+                places no recorded anchor 5' of that UMI at a fixed distance, or
+                if variable-length bounds are invalid.
         """
         self.fastq = FastqFile(fastq_file)
         self.chemistry_name = chemistry_name
@@ -74,18 +211,49 @@ class UmiExtractor:
         umi = self.chemistry.umi_component()
         located = self.chemistry.resolve_anchor_offset(umi)
 
+        canonical_len = canonical_umi_length if canonical_umi_length is not None else umi.length
+        min_len = min_umi_length if min_umi_length is not None else canonical_len
+        max_len = max_umi_length if max_umi_length is not None else canonical_len
+
+        if canonical_len < 1 or min_len < 1 or max_len < min_len:
+            raise ValueError(
+                f"Invalid UMI length bounds: min={min_len}, max={max_len}, "
+                f"canonical={canonical_len}"
+            )
+        if max_anchor_errors < 0:
+            raise ValueError(f"max_anchor_errors must be non-negative, got {max_anchor_errors}")
+        if not preserve_raw_umi:
+            _reject_colliding_fixed_width_projection()
+
         self.umi_name = umi.name
         self.umi_pos_key = umi.position_key
-        self.umi_length = umi.length
+        self.umi_length = canonical_len
+        self.min_umi_length = min_len
+        self.max_umi_length = max_len
+        self.is_variable_length = min_len != max_len
+        self.preserve_raw_umi = preserve_raw_umi
+        self.max_anchor_errors = max_anchor_errors
         self.anchor_pos_key = located.position_key
         self.umi_offset = located.offset
 
-        # Diagnostic only, so a chemistry whose UMI has no homopolymer 3' of it
-        # extracts exactly as well and simply reports no anchor-run section. A
-        # non-homopolymer neighbour carries no homopolymer_base, which is why the
-        # base is read off the component rather than assumed present.
+        # Diagnostic in fixed-width mode; also used as fallback anchor in variable-length
+        # mode when no explicit sequence motif is supplied or declared on the neighbour.
         right = self.chemistry.umi_right_anchor()
         self.anchor_base = right.homopolymer_base if right is not None else None
+        self.anchor_min_run = right.min_run if (right is not None and right.min_run) else 3
+
+        resolved_motif = (
+            right_anchor_motif.upper()
+            if right_anchor_motif is not None
+            else (right.sequence.upper() if (right is not None and right.sequence) else None)
+        )
+        self.right_anchor_motif = resolved_motif
+
+        if self.is_variable_length and self.right_anchor_motif is None and self.anchor_base is None:
+            raise ValueError(
+                f"Variable-length UMI extraction ({min_len}..{max_len}) requires either "
+                "right_anchor_motif or a chemistry right anchor."
+            )
 
         self.barcode_names = [
             component.name
@@ -146,7 +314,9 @@ class UmiExtractor:
         accepted = 0
         missing_left_anchor = 0
         truncated = 0
+        unmatched_right_anchor = 0
         run_counts: Counter[int] = Counter()
+        observed_length_counts: Counter[int] = Counter()
 
         # Validate the first read's header against the chemistry before writing
         # anything, so a chemistry / FASTQ mismatch fails fast with a clear error
@@ -168,17 +338,39 @@ class UmiExtractor:
                     continue
 
                 umi_start = parse_span(pos)[1] + self.umi_offset
-                umi_end = umi_start + self.umi_length
-                if umi_end > len(seq):
-                    # The read ends inside the UMI, so the fixed-length slice
-                    # does not exist. Taking a short one would emit a UMI whose
-                    # length silently disagrees with every other read's.
-                    truncated += 1
-                    continue
+                if not self.is_variable_length:
+                    umi_end = umi_start + self.umi_length
+                    if umi_end > len(seq):
+                        # The read ends inside the UMI, so the fixed-length slice
+                        # does not exist. Taking a short one would emit a UMI whose
+                        # length silently disagrees with every other read's.
+                        truncated += 1
+                        continue
+                    umi_tag = seq[umi_start:umi_end]
+                else:
+                    if umi_start + self.min_umi_length > len(seq):
+                        truncated += 1
+                        continue
+                    var_end = locate_variable_umi_end(
+                        seq,
+                        umi_start,
+                        self.min_umi_length,
+                        self.max_umi_length,
+                        self.umi_length,
+                        right_anchor_motif=self.right_anchor_motif,
+                        max_anchor_errors=self.max_anchor_errors,
+                        anchor_base=self.anchor_base,
+                        anchor_min_run=self.anchor_min_run,
+                    )
+                    if var_end is None:
+                        unmatched_right_anchor += 1
+                        continue
+                    umi_end = var_end
+                    raw_umi = seq[umi_start:umi_end]
+                    observed_length_counts[len(raw_umi)] += 1
+                    umi_tag = raw_umi
 
-                ann.set(self.umi_name, seq[umi_start:umi_end])
-                # Always the full fixed width: a read that could only yield a
-                # short span was counted truncated above and never reaches here.
+                ann.set(self.umi_name, umi_tag)
                 ann.set(self.umi_pos_key, format_span(umi_start, umi_end))
                 FastqFile.write_read(umi_stream, ann.render(), seq, qual)
 
@@ -197,6 +389,10 @@ class UmiExtractor:
             umi_length=self.umi_length,
             homopolymer_base=self.anchor_base,
             homopolymer_run_counts=dict(run_counts),
+            min_umi_length=self.min_umi_length if self.is_variable_length else None,
+            max_umi_length=self.max_umi_length if self.is_variable_length else None,
+            unmatched_right_anchor=unmatched_right_anchor,
+            observed_length_counts=dict(observed_length_counts),
         )
 
         with umi_stats_path.open("w") as report_file:

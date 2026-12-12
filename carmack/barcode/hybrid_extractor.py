@@ -28,6 +28,20 @@ class HybridExtractor:
     ):
         self.chemistry = chemistry
         self.matchers = matchers
+        barcode_components = self.chemistry.read_structure.get_components_by_type(
+            ReadComponentType.BARCODE
+        )
+        self._barcode_plan: tuple[tuple[str, int, str | None], ...] = tuple(
+            (
+                comp.name,
+                comp.length,
+                prev_bc.name
+                if (prev_bc := self.chemistry.read_structure.get_previous(comp, bc_only=True))
+                is not None
+                else None,
+            )
+            for comp in barcode_components
+        )
 
     def process_read(self, read_name: str, read: str, qual: str) -> ReadMatchResult:
         """
@@ -37,15 +51,14 @@ class HybridExtractor:
         matching history for each barcode component. The final result includes the matched barcodes
         and their statuses.
         """
-        barcode_components = self.chemistry.read_structure.get_components_by_type(
-            ReadComponentType.BARCODE
-        )
+        barcode_plan = self._barcode_plan
+        read_len = len(read)
 
         search_start_idx_tracker: dict[str, int] = {
-            component.name: 0 for component in barcode_components
+            bc_name: 0 for bc_name, _, _ in barcode_plan
         }
         barcode_match_tracker: dict[str, BarcodeMatchHistory] = {
-            component.name: BarcodeMatchHistory(component.name) for component in barcode_components
+            bc_name: BarcodeMatchHistory(bc_name) for bc_name, _, _ in barcode_plan
         }
 
         for matcher_method, matcher in self.matchers.items():
@@ -54,21 +67,17 @@ class HybridExtractor:
                 raise ValueError(f"Unknown matcher method '{matcher_method}'")
 
             # Iterate through barcode components in the order defined by the read structure
-            for component in barcode_components:
-                bc_name: str = component.name
-
+            for bc_name, comp_len, prev_bc_name in barcode_plan:
                 # Determine the end of the previous matched barcode
                 # This will be used to trim the read to reduce search space
-                prev_bc = self.chemistry.read_structure.get_previous(component, bc_only=True)
-                prev_bc_name = prev_bc.name if prev_bc else None
                 search_start_idx = search_start_idx_tracker[prev_bc_name] if prev_bc_name else 0
 
-                if search_start_idx >= len(read) - component.length:
+                if search_start_idx >= read_len - comp_len:
                     search_start_idx = 0  # Reset to start if we've gone beyond the read length
 
                 if bc_name not in matcher:
                     raise ValueError(
-                        f"Matcher '{matcher_method}' does not have a matcher for barcode component '{component.name}'"
+                        f"Matcher '{matcher_method}' does not have a matcher for barcode component '{bc_name}'"
                     )
 
                 # Start matching
