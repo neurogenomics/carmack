@@ -21,12 +21,10 @@ from functools import cached_property
 from pathlib import Path
 from unittest import mock
 
+import carmack.__main__
 import pysam
 import pytest
 from assertpy import assert_that
-from click.testing import CliRunner
-
-import carmack.__main__
 from carmack.assign_targets.target_assigner import NO_TARGET, TargetAssigner
 from carmack.barcode.barcode_utils import (
     bounded_edit_distance,
@@ -58,7 +56,11 @@ from carmack.prepare_reads import (
     is_polyg_dark_cycle_read,
 )
 from carmack.prepare_reads.read_preparer import ReadPreparer
-from carmack.umi.umi_extractor import UmiExtractor, normalize_umi_sequence
+from carmack.prepare_reads.scrna_writer import ScrnaWriter
+from carmack.umi.umi_dedup import cluster_variable_length_umis
+from carmack.umi.umi_extractor import UmiExtractor
+from click.testing import CliRunner
+
 from tests.utils import read_gzip_text, strip_report_run_details
 
 
@@ -215,35 +217,113 @@ class ChemistrySk727TwelveNtUmi(ChemistryCarmackCustomSeq10):
 
 
 class TestSk727VariableLengthUmiRescue:
-    """Deliverable 2: SK727 10..13 nt variable-length pre-IVT UMI indel rescue."""
+    """Deliverable 2: SK727 10..13 nt variable-length pre-IVT UMI indel rescue (raw collision-free)."""
 
-    def test_normalize_umi_sequence_zero_canonical_loss_and_disjoint_indel_subspaces(
-        self,
+    def test_raw_variable_umis_prevent_4_to_1_quartet_collision_and_support_length_aware_dedup(
+        self, tmp_path: Path
     ) -> None:
-        rng = random.Random(727)
-        canonical_12 = {
-            "".join(rng.choice("ACGT") for _ in range(12)) for _ in range(500)
-        }
-        for u12 in canonical_12:
-            assert_that(normalize_umi_sequence(u12, 12)).is_equal_to(u12)
+        chem = ChemistrySk727TwelveNtUmi()
+        bc3 = chem.barcode_whitelists["BC3"][0]
+        bc2 = chem.barcode_whitelists["BC2"][0]
+        bc1 = chem.barcode_whitelists["BC1"][0]
+        head = bc3 + PRIMER_C + bc2 + PRIMER_A + bc1
+        bc1_start = len(bc3) + len(PRIMER_C) + len(bc2) + len(PRIMER_A)
+        umi_start = len(head)
+        insert = "CTGACTGACTGACTGACTGA"
 
-        del_11 = {"".join(rng.choice("ACGT") for _ in range(11)) for _ in range(400)}
-        del_10 = {"".join(rng.choice("ACGT") for _ in range(10)) for _ in range(400)}
+        def make_read(rid: str, raw_umi: str) -> tuple[str, str, str]:
+            ann = ReadAnnotation(read_id=rid)
+            ann.set("BC3", bc3)
+            ann.set("BC2", bc2)
+            ann.set("BC1", bc1)
+            ann.set("BC1_POS", format_span(bc1_start, umi_start))
+            seq = head + raw_umi + ME + insert
+            return ann.render(), seq, "I" * len(seq)
 
-        norm_11 = {normalize_umi_sequence(u, 12) for u in del_11}
-        norm_10 = {normalize_umi_sequence(u, 12) for u in del_10}
+        # Astra quartet: 11-nt X, 12-nt XC, 13-nt XCA, 13-nt XCT must NEVER collapse into one 12-nt tag!
+        x_11 = "ACGTACGTACG"
+        xc_12 = "ACGTACGTACGC"
+        xca_13 = "ACGTACGTACGCA"
+        xct_13 = "ACGTACGTACGCT"
+        in_fq = tmp_path / "quartet.r1_annotated.fastq.gz"
+        _write_fastq_gz(
+            in_fq,
+            [
+                make_read("q_11", x_11),
+                make_read("q_12", xc_12),
+                make_read("q_13a", xca_13),
+                make_read("q_13t", xct_13),
+            ],
+        )
 
-        # 100% injective within 11-nt and within 10-nt, and 0 collisions between 10-nt and 11-nt
-        assert_that(len(norm_11)).is_equal_to(len(del_11))
-        assert_that(len(norm_10)).is_equal_to(len(del_10))
-        assert_that(norm_10 & norm_11).is_empty()
-        for tag in norm_10 | norm_11:
-            assert_that(len(tag)).is_equal_to(12)
-            assert_that(set(tag).issubset({"A", "C", "G", "T"})).is_true()
+        with mock.patch(
+            "carmack.umi.umi_extractor.ChemistryFactory.get_chemistry",
+            return_value=chem,
+        ):
+            with pytest.raises(ValueError, match="4-to-1 molecule collisions"):
+                UmiExtractor(
+                    str(in_fq),
+                    chem.name,
+                    min_umi_length=10,
+                    max_umi_length=13,
+                    preserve_raw_umi=False,
+                )
 
-        # 13-nt insertion is normalized to 12-nt pure ACGT
-        u13 = "ACGTACGTACGTA"
-        assert_that(normalize_umi_sequence(u13, 12)).is_equal_to("ACGTACGTACGT")
+            ext = UmiExtractor(
+                str(in_fq),
+                chem.name,
+                min_umi_length=10,
+                max_umi_length=13,
+                canonical_umi_length=12,
+            )
+            ext.extract_umis(str(tmp_path), prefix="quartet")
+
+        out_lines = read_gzip_text(tmp_path / "quartet.r1_umi.fastq.gz").splitlines()
+        parsed = [ReadAnnotation.parse(out_lines[i][1:]) for i in range(0, len(out_lines), 4)]
+        emitted_umis = {ann.read_id: ann.get("UMI") for ann in parsed}
+        assert_that(emitted_umis).is_equal_to(
+            {"q_11": x_11, "q_12": xc_12, "q_13a": xca_13, "q_13t": xct_13}
+        )
+        assert_that(len(set(emitted_umis.values()))).is_equal_to(4)
+
+        # Equal-count molecules remain 4 distinct families under both exact (max_edits=0) and directional (max_edits=1)
+        eq_counts = {x_11: 10, xc_12: 10, xca_13: 10, xct_13: 10}
+        assert_that(len(cluster_variable_length_umis(eq_counts, max_edits=0))).is_equal_to(4)
+        assert_that(len(cluster_variable_length_umis(eq_counts, max_edits=1))).is_equal_to(4)
+
+        # High-depth 12-nt parent (40 reads) absorbs low-count 1-bp deletion/insertion PCR error children (1 read each)
+        # across mixed lengths without crashing (unlike umi_tools 1.1.6 Cython edit_distance)
+        pcr_family = {xc_12: 40, x_11: 1, xca_13: 1, "TTTTTTTTTTTT": 15}
+        clustered = cluster_variable_length_umis(pcr_family, max_edits=1)
+        assert_that(len(clustered)).is_equal_to(2)
+        assert_that(clustered[0].representative).is_equal_to(xc_12)
+        assert_that(clustered[0].total_reads).is_equal_to(42)
+        assert_that(clustered[1].representative).is_equal_to("TTTTTTTTTTTT")
+
+        # ScrnaWriter refuses variable-width UMI records atomically before writing any stream
+        writer = ScrnaWriter(chem)
+        bad_ann = parsed[0]  # 11-nt UMI on 12-nt chemistry
+        bad_ann.set("BC3_POS", format_span(0, len(bc3)))
+        bad_ann.set("BC2_POS", format_span(len(bc3) + len(PRIMER_C), len(bc3) + len(PRIMER_C) + len(bc2)))
+        import io
+
+        s_r1, s_r2, s_bc = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        with pytest.raises(ValueError, match="STARsolo barcodes FASTQ layout requires fixed 12 bp"):
+            writer.write_read(
+                bad_ann,
+                head + x_11 + ME + insert,
+                "I" * (len(head) + len(x_11) + len(ME) + len(insert)),
+                len(head) + len(x_11) + len(ME),
+                "q_11",
+                insert,
+                "I" * len(insert),
+                s_r1,
+                s_r2,
+                s_bc,
+            )
+        assert_that(s_r1.getvalue()).is_empty()
+        assert_that(s_r2.getvalue()).is_empty()
+        assert_that(s_bc.getvalue()).is_empty()
 
     def test_sk727_variable_length_extraction_rescues_10_to_13_nt_with_zero_12nt_loss(
         self, tmp_path: Path
@@ -320,22 +400,23 @@ class TestSk727VariableLengthUmiRescue:
             (umi_start, umi_start + 12)
         )
 
-        # Rescued 10/11/13-nt molecules carry 12-nt normalized tags AND true UMI_POS spans
-        assert_that(by_id["del_10"].get("UMI")).is_equal_to("ACACACACACGT")
+        # Rescued 10/11/13-nt molecules preserve exact raw observed UMI sequences AND true UMI_POS spans
+        assert_that(by_id["del_10"].get("UMI")).is_equal_to("ACACACACAC")
         assert_that(parse_span(by_id["del_10"].get("UMI_POS"))).is_equal_to(
             (umi_start, umi_start + 10)
         )
-        assert_that(by_id["del_11"].get("UMI")).is_equal_to("CTCTCTCTCTCC")
+        assert_that(by_id["del_11"].get("UMI")).is_equal_to("CTCTCTCTCTC")
         assert_that(parse_span(by_id["del_11"].get("UMI_POS"))).is_equal_to(
             (umi_start, umi_start + 11)
         )
-        assert_that(by_id["ins_13"].get("UMI")).is_equal_to("GTGTGTGTGTGT")
+        assert_that(by_id["ins_13"].get("UMI")).is_equal_to("GTGTGTGTGTGTG")
         assert_that(parse_span(by_id["ins_13"].get("UMI_POS"))).is_equal_to(
             (umi_start, umi_start + 13)
         )
 
         report = (tmp_path / "SK727.umi_stats.txt").read_text(encoding="utf-8")
         assert_that(report).contains("Pre-Alignment UMI Retention & Indel Rescue Telemetry")
+        assert_that(report).contains("preserved raw (nominal 12 bases)")
         assert_that(report).contains("Canonical (12 bp) molecules retained: 2")
         assert_that(report).contains("Indel-rescued non-canonical molecules: 3")
 

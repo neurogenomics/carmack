@@ -167,7 +167,7 @@ def extract_barcodes(fastq, chemistry, output_dir, prefix, cpu_count, fast):
 @click.option("-p", "--prefix", required=False, type=str, default=None, show_default=True, help="Prefix for generated files")
 @click.option("--min-umi-length", required=False, type=int, default=None, help="Optional minimum observed UMI length for anchor-aware oligo indel rescue.")
 @click.option("--max-umi-length", required=False, type=int, default=None, help="Optional maximum observed UMI length for anchor-aware oligo indel rescue.")
-@click.option("--canonical-umi-length", required=False, type=int, default=None, help="Optional canonical output UMI width when normalizing variable-length UMIs.")
+@click.option("--canonical-umi-length", required=False, type=int, default=None, help="Optional nominal UMI width preferred on anchor tie-breaks during variable-length UMI extraction.")
 @click.option("--right-anchor-motif", required=False, type=str, default=None, help="Optional downstream adapter/ME sequence motif used for variable-length UMI boundary detection.")
 @click.option("--max-anchor-errors", required=False, type=int, default=None, help="Maximum substitutions allowed when matching --right-anchor-motif.")
 def extract_umis(

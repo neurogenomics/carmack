@@ -43,40 +43,13 @@ from carmack.utils import get_prefix, homopolymer_run_length
 log = logging.getLogger(__name__)
 
 
-def normalize_umi_sequence(raw_umi: str, canonical_length: int) -> str:
-    """Normalize a variable-length UMI to fixed ``canonical_length`` using pure ACGT bases.
-
-    Canonical-length UMIs (``len(raw_umi) == canonical_length``) are returned
-    unchanged, guaranteeing zero loss or collision of canonical molecules.
-    Shorter deletion-indel UMIs receive a deterministic, suffix-disjoint ACGT
-    padding code so distinct deletion lengths (e.g. 10 nt vs 11 nt) land in
-    disjoint subspaces and remain injective within each length class while
-    avoiding non-ACGT symbols rejected by STARsolo/UMI-tools/BAM consumers.
-    Longer insertion-indel UMIs are deterministically truncated to their 5'
-    ``canonical_length`` prefix.
-
-    Args:
-        raw_umi: Observed UMI substring extracted ahead of the downstream anchor.
-        canonical_length: Fixed output width expected by downstream consumers.
-
-    Returns:
-        Normalized pure-ACGT UMI string of length ``canonical_length``.
-    """
-    obs_len = len(raw_umi)
-    if obs_len == canonical_length:
-        return raw_umi
-    if obs_len > canonical_length:
-        return raw_umi[:canonical_length]
-
-    pad_len = canonical_length - obs_len
-    if pad_len == 1:
-        return raw_umi + "C"
-    if pad_len == 2:
-        return raw_umi + "GT"
-    if pad_len == 3:
-        return raw_umi + "AGA"
-    prefix = ("TC" * ((pad_len + 1) // 2))[: pad_len - 1]
-    return raw_umi + prefix + "G"
+def _reject_colliding_fixed_width_projection() -> None:
+    """Reject lossy fixed-width padding/truncation of variable-length UMIs."""
+    raise ValueError(
+        "Fixed-width padding/truncation of variable-length UMIs causes 4-to-1 molecule collisions "
+        "(e.g. 11-nt X, 12-nt XC, and 13-nt XCA/XCT). Preserve raw observed UMI sequences and "
+        "deduplicate with carmack.umi.umi_dedup.cluster_variable_length_umis."
+    )
 
 
 def _anchor_substitution_distance(
@@ -204,6 +177,7 @@ class UmiExtractor:
         canonical_umi_length: int | None = None,
         right_anchor_motif: str | None = None,
         max_anchor_errors: int = 2,
+        preserve_raw_umi: bool = True,
     ) -> None:
         """Resolve the chemistry and derive the UMI extraction parameters.
 
@@ -248,6 +222,8 @@ class UmiExtractor:
             )
         if max_anchor_errors < 0:
             raise ValueError(f"max_anchor_errors must be non-negative, got {max_anchor_errors}")
+        if not preserve_raw_umi:
+            _reject_colliding_fixed_width_projection()
 
         self.umi_name = umi.name
         self.umi_pos_key = umi.position_key
@@ -255,6 +231,7 @@ class UmiExtractor:
         self.min_umi_length = min_len
         self.max_umi_length = max_len
         self.is_variable_length = min_len != max_len
+        self.preserve_raw_umi = preserve_raw_umi
         self.max_anchor_errors = max_anchor_errors
         self.anchor_pos_key = located.position_key
         self.umi_offset = located.offset
@@ -391,7 +368,7 @@ class UmiExtractor:
                     umi_end = var_end
                     raw_umi = seq[umi_start:umi_end]
                     observed_length_counts[len(raw_umi)] += 1
-                    umi_tag = normalize_umi_sequence(raw_umi, self.umi_length)
+                    umi_tag = raw_umi
 
                 ann.set(self.umi_name, umi_tag)
                 ann.set(self.umi_pos_key, format_span(umi_start, umi_end))

@@ -131,8 +131,8 @@ class UmiExtractionStats:
         if self.is_variable_length:
             return (
                 f"# Variable-length anchor-aware UMI extraction: observed lengths "
-                f"{self.min_umi_length}..{self.max_umi_length} bases normalized to "
-                f"canonical {self.umi_length} bases.\n"
+                f"{self.min_umi_length}..{self.max_umi_length} bases preserved raw "
+                f"(nominal {self.umi_length} bases).\n"
             )
         return (
             f"# The UMI is the fixed {self.umi_length} bases following the left anchor, so its\n"
