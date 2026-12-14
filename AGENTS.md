@@ -50,3 +50,30 @@ work.
 - Group tests in classes, use fixtures for setup and `pytest.mark.parametrize` for scenarios, and
   assert with `assertpy`'s `assert_that`.
 - Keep tests isolated: write files under `tmp_path`, and never touch the network.
+
+## Repository-specific rules
+
+These conventions extend the standards above and `.github/copilot-instructions.md` for `carmack`. Where a change intentionally departs from a convention, explain why in the issue and update the convention in the same PR.
+
+**Planning and prior decisions**
+- Break multi-concept initiatives into one `epic` issue with one `task` sub-issue per concept, and open one PR per sub-issue (`Closes #N`). Link existing issues and PRs rather than duplicating in-flight work.
+- Check repository history and closed issues/PRs before proposing design changes. Do not revisit deliberately settled decisions (for example, fixed-length UMI slicing in #66) without new empirical evidence and explicit maintainer agreement in an issue first.
+
+**Formatting, scope, and code hygiene**
+- Format Python with `isort` then `black --line-length 99` (matching `pyproject.toml` and `.githooks/pre-commit`) and use scoped conventional commits.
+- Keep every PR strictly in scope: no drive-by refactors of unrelated code, no unused functions or dead options, and no production branches that exist only to be triggered by tests.
+- Performance optimisations must preserve byte-identical outputs on `main` and the golden baseline (#35) as well as matcher contracts (#79, #91).
+- No environment- or log-level-dependent fast paths (for example, skipping a fast path under `logging.DEBUG` or inspecting `type(self)` to detect subclasses), and no exact float-equality special cases (`==` on floats; use tolerances or `pytest.approx` in tests).
+
+**Tests**
+- Mirror the source module layout under `tests/` (for example, matcher tests belong in `tests/test_barcode_matchers.py`, not an initiative-named mega-file), and reuse existing fixture generators (such as the BAM fixture helpers in `tests/test_linear_dedup.py`) instead of hand-building duplicates.
+- Tests must verify product behaviour deterministically and exist for a reason. Never add wall-clock timing assertions, tests that only verify arithmetic computed inside the test itself, or tests of branches added solely to be tested.
+
+**Docs, CLI help, and benchmarks**
+- Keep CLI `--help`, docstrings, and shipped behaviour strictly in sync, and ensure every user-facing feature works end to end across stages.
+- Place design and benchmark notes in `docs/design/<topic>.md` and link them from `docs/README.md`. Never paste large scripts into markdown docs; either commit a standalone script where appropriate or invoke the CLI directly.
+- Every performance or algorithmic claim must match the actual implementation and cite committed, reproducible measurements against `main` on real data with the shipped chemistry/whitelist and hardware stated.
+
+**Public-repository hygiene**
+- Never commit internal or agent planning labels (such as deliverable numbers, phase tags, or internal fault codes) in code, tests, docstrings, or docs.
+- Never commit personal or local filesystem paths, usernames, host or cluster names, compute-accounting figures, or internal sample IDs anywhere in the repository — including in test deny-lists.
