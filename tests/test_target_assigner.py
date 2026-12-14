@@ -76,7 +76,12 @@ from carmack.barcode.barcode_utils import edit_distance
 from carmack.barcode.matchers.kmer_matcher import KmerMatcher
 from carmack.chemistry.annotation import format_span, parse_span, position_key
 from carmack.chemistry.chemistry_base import ChemistryBase
-from carmack.chemistry.chemistry_carmack_custom_seq_1_0 import ChemistryCarmackCustomSeq10
+from carmack.chemistry.chemistry_carmack_custom_seq_1_0 import (
+    ME,
+    PRIMER_A,
+    PRIMER_C,
+    ChemistryCarmackCustomSeq10,
+)
 from carmack.chemistry.chemistry_factory import ChemistryFactory
 from carmack.chemistry.read_component import ReadComponent, ReadComponentType
 from carmack.chemistry.read_structure import ReadStructure
@@ -85,6 +90,7 @@ from carmack.io.gzip_file import GzipFile
 from carmack.io.read_annotation import ReadAnnotation
 from carmack.io.subprocess_stream import SubprocessStream
 from carmack.parallel import map_batches_in_order
+from carmack.prepare_reads.read_preparer import ReadPreparer
 from carmack.umi.umi_extractor import UmiExtractor
 from carmack.utils import get_cpu_count
 from tests.utils import (
@@ -3352,3 +3358,130 @@ class TestAssignTargetsEndToEnd:
         assigned = [ann.get(TGIDX_NAME) for ann in read_annotations(assigned_fastq)]
         assert_that(set(assigned)).is_subset_of(allowed)
         assert_that(assigned).does_not_contain(None)
+
+
+class _TwoTargetsForwardChemistry(ChemistryCarmackCustomSeq10):
+    """Two-target chemistry with whitelist ('TATAGCCT', 'ATAGAGGC')."""
+
+    @cached_property
+    def name(self) -> str:
+        return "custom_seq_two_targets_forward"
+
+    def tgidx_whitelist(self) -> tuple[str, ...]:
+        return ("TATAGCCT", "ATAGAGGC")
+
+
+class _TwoTargetsReversedChemistry(ChemistryCarmackCustomSeq10):
+    """Two-target chemistry with reversed whitelist ('ATAGAGGC', 'TATAGCCT')."""
+
+    @cached_property
+    def name(self) -> str:
+        return "custom_seq_two_targets_reversed"
+
+    def tgidx_whitelist(self) -> tuple[str, ...]:
+        return ("ATAGAGGC", "TATAGCCT")
+
+
+@substitute_pool
+class TestTargetWhitelistOrderSymmetry:
+    """Target assignment and read preparation must be invariant to TGIDX whitelist order."""
+
+    def test_two_target_whitelist_reversal_produces_identical_outputs(
+        self, tmp_path: Path
+    ) -> None:
+        chem_fwd = _TwoTargetsForwardChemistry()
+        chem_rev = _TwoTargetsReversedChemistry()
+
+        bc3 = chem_fwd.barcode_whitelists["BC3"][0]
+        bc2 = chem_fwd.barcode_whitelists["BC2"][0]
+        bc1 = chem_fwd.barcode_whitelists["BC1"][0]
+        umi = "ACGTACGT"
+        prefix_seq = bc3 + PRIMER_C + bc2 + PRIMER_A + bc1 + umi
+        bc1_start = len(bc3) + len(PRIMER_C) + len(bc2) + len(PRIMER_A)
+        bc1_end = bc1_start + 10
+        umi_end = len(prefix_seq)
+        insert = "CTGACTGACTGACTGACTGACTGACTGA"
+
+        planted_windows = [
+            ("exact_t0_g4", 4, "TATAGCCT"),
+            ("exact_t1_g4", 4, "ATAGAGGC"),
+            ("exact_t0_g7", 7, "TATAGCCT"),
+            ("exact_t1_g7", 7, "ATAGAGGC"),
+            ("sub_t0_mid", 5, "TATCGCCT"),
+            ("sub_t1_mid", 5, "ATACAGGC"),
+            ("sub_t0_end", 4, "TATAGCCA"),
+            ("sub_t1_end", 4, "ATAGAGGT"),
+            ("del_t0", 4, "TATAGCT"),
+            ("del_t1", 4, "ATAGAGC"),
+            ("ins_t0", 4, "TATTAGCCT"),
+            ("ins_t1", 4, "ATTAGAGGC"),
+            ("equidistant_tie", 4, "AATAGAGC"),
+            ("scrna_noindex_1", 4, "CAGCTGATCGGAAGAGCACA"),
+            ("scrna_noindex_2", 6, "TTGCATCGATCGATCGATCG"),
+        ]
+
+        umi_fastq = tmp_path / "sym.r1_umi.fastq.gz"
+        r2_fastq = tmp_path / "sym.r2.fastq.gz"
+        with (
+            gzip.open(umi_fastq, "wt", encoding="utf-8") as r1_handle,
+            gzip.open(r2_fastq, "wt", encoding="utf-8") as r2_handle,
+        ):
+            for read_id, g_run, target_win in planted_windows:
+                ann = ReadAnnotation(read_id=read_id)
+                ann.set("BC3", bc3)
+                ann.set("BC3_POS", format_span(0, 10))
+                ann.set("BC2", bc2)
+                ann.set("BC2_POS", format_span(32, 42))
+                ann.set("BC1", bc1)
+                ann.set("BC1_POS", format_span(bc1_start, bc1_end))
+                ann.set("UMI", umi)
+                ann.set("UMI_POS", format_span(bc1_end, umi_end))
+                r1_seq = prefix_seq + ("G" * g_run) + target_win + ME + insert
+                r1_handle.write(f"@{ann.render()}\n{r1_seq}\n+\n{'I' * len(r1_seq)}\n")
+                r2_handle.write(f"@{read_id}\n{'ACGTACGTAC' * 6}\n+\n{'I' * 60}\n")
+
+        outputs = {}
+        for label, chem in (("fwd", chem_fwd), ("rev", chem_rev)):
+            run_dir = tmp_path / label
+            run_dir.mkdir()
+            with mock.patch(
+                "carmack.assign_targets.target_assigner.ChemistryFactory.get_chemistry",
+                return_value=chem,
+            ):
+                assigner = TargetAssigner(str(umi_fastq), chem.name, n_workers=1)
+                assign_stats = assigner.assign_targets(str(run_dir), prefix="sym")
+
+            tgidx_out = run_dir / "sym.r1_tgidx.fastq.gz"
+            with mock.patch(
+                "carmack.prepare_reads.read_preparer.ChemistryFactory.get_chemistry",
+                return_value=chem,
+            ):
+                preparer = ReadPreparer(str(tgidx_out), str(r2_fastq), chem.name, n_workers=1)
+                prep_stats = preparer.prepare_reads(str(run_dir), prefix="sym")
+
+            outputs[label] = (run_dir, assign_stats, prep_stats)
+
+        dir_fwd, assign_fwd, prep_fwd = outputs["fwd"]
+        dir_rev, assign_rev, prep_rev = outputs["rev"]
+
+        assert_that(read_gzip_text(dir_fwd / "sym.r1_tgidx.fastq.gz")).is_equal_to(
+            read_gzip_text(dir_rev / "sym.r1_tgidx.fastq.gz")
+        )
+        assert_that(assign_fwd).is_equal_to(assign_rev)
+        assert_that(assign_fwd.target_counts["TATAGCCT"]).is_greater_than(0)
+        assert_that(assign_fwd.target_counts["ATAGAGGC"]).is_greater_than(0)
+
+        assert_that(prep_fwd).is_equal_to(prep_rev)
+        assert_that(
+            strip_report_run_details((dir_fwd / "sym.prepare_stats.txt").read_text())
+        ).is_equal_to(strip_report_run_details((dir_rev / "sym.prepare_stats.txt").read_text()))
+        assert_that((dir_fwd / "sym.detected_targets.txt").read_text()).is_equal_to(
+            (dir_rev / "sym.detected_targets.txt").read_text()
+        )
+        for target in ("TATAGCCT", "ATAGAGGC", "none"):
+            assert_that(read_gzip_text(dir_fwd / f"sym.{target}.r1.fastq.gz")).is_equal_to(
+                read_gzip_text(dir_rev / f"sym.{target}.r1.fastq.gz")
+            )
+            assert_that(read_gzip_text(dir_fwd / f"sym.{target}.r2.fastq.gz")).is_equal_to(
+                read_gzip_text(dir_rev / f"sym.{target}.r2.fastq.gz")
+            )

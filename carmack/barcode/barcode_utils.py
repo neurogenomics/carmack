@@ -94,6 +94,76 @@ def edit_distance(seq1, seq2, n_char="N", n_matches_any=True):
     return distance
 
 
+def precompute_myers_masks(pattern: str) -> dict[str, int]:
+    """Precompute character bitmasks for Myers' bit-parallel edit-distance algorithm.
+
+    Args:
+        pattern: Pattern sequence (without wildcards).
+
+    Returns:
+        Mapping of each distinct character in ``pattern`` to its positional bitmask.
+    """
+    peq: dict[str, int] = {}
+    for idx, ch in enumerate(pattern):
+        peq[ch] = peq.get(ch, 0) | (1 << idx)
+    return peq
+
+
+def has_bounded_substring_match_precomputed(
+    text: str,
+    peq: Mapping[str, int],
+    pattern_len: int,
+    max_errors: int,
+) -> bool:
+    """Return whether any substring of ``text`` is within ``max_errors`` edits of pattern.
+
+    Uses Myers' (1999) bit-parallel semi-global dynamic programming recurrence
+    (free start and free end in ``text``, exact Levenshtein distance against a
+    pure-alphabet pattern with precomputed ``peq`` bitmasks). Assumes neither
+    ``text`` nor the pattern contains wildcards.
+
+    Args:
+        text: Pure-alphabet text region to scan.
+        peq: Precomputed character bitmasks from :func:`precompute_myers_masks`.
+        pattern_len: Length of the pattern sequence.
+        max_errors: Maximum allowed Levenshtein distance.
+
+    Returns:
+        True if there exists ``0 <= s <= e <= len(text)`` with
+        ``edit_distance(text[s:e], pattern, n_matches_any=False) <= max_errors``.
+    """
+    if pattern_len <= max_errors:
+        return True
+    if not text:
+        return False
+
+    all_ones = (1 << pattern_len) - 1
+    pv = all_ones
+    mv = 0
+    score = pattern_len
+    high_bit = 1 << (pattern_len - 1)
+
+    for ch in text:
+        eq = peq.get(ch, 0)
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = mv | (~(xh | pv) & all_ones)
+        mh = pv & xh
+        if ph & high_bit:
+            score += 1
+        elif mh & high_bit:
+            score -= 1
+            if score <= max_errors:
+                return True
+        # Semi-global free start in text: row-0 horizontal delta is 0 (no `| 1`).
+        ph = (ph << 1) & all_ones
+        mh = (mh << 1) & all_ones
+        pv = mh | (~(xv | ph) & all_ones)
+        mv = ph & xv
+
+    return score <= max_errors
+
+
 def make_barcode_rank_plot(barcode_counts: Mapping[str, int]) -> "Figure":
     """Create a barcode-rank plot from full-barcode counts.
 
