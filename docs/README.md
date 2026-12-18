@@ -22,3 +22,5 @@ Why an internal works the way it does, one topic per file.
   worker pool, its default cap of 16, and its memory footprint.
 - [Prepare-reads writer lifecycle](design/prepare-reads-writer-lifecycle.md): the ordering
   of gzip writers and the forked worker pool in `prepare-reads`.
+- [Barcode edit distance](design/barcode-edit-distance.md): the bit-vector distance, how its
+  output was shown to be unchanged, and what its timings do and do not establish.
