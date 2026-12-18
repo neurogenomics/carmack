@@ -53,6 +53,9 @@ class KmerMatcher(MatcherBase):
         super().__init__(whitelist, component, chemistry)
         self.k = k
         self.max_errors = max_errors
+        self._sorted_whitelist: tuple[str, ...] = tuple(sorted(self.whitelist_set))
+        self._min_bc_len: int = min((len(bc) for bc in self._sorted_whitelist), default=0)
+        self._max_bc_len: int = max((len(bc) for bc in self._sorted_whitelist), default=0)
 
         self.kmer_index = self.build_kmer_index()
 
@@ -73,7 +76,7 @@ class KmerMatcher(MatcherBase):
         """
         log.debug(f"Building k-mer index for {len(self.whitelist_set)} barcodes with k={self.k}")
         index: dict[str, list[tuple[str, int]]] = defaultdict(list)
-        for bc in self.whitelist_set:
+        for bc in self._sorted_whitelist:
             for i in range(len(bc) - self.k + 1):
                 kmer = bc[i : i + self.k]
                 index[kmer].append((bc, i))
@@ -140,15 +143,19 @@ class KmerMatcher(MatcherBase):
             )
 
         # How far the declared layout can have moved this component, which is the whole of
-        # where a candidate for it may sit. Seeds are still scanned over the whole read from
-        # start_idx, so the seed floor keeps its documented meaning; what the window bounds is
-        # where a *verified* candidate may end up. Without it a whitelist entry lying anywhere
+        # where a candidate for it may sit. Seeds are scanned from start_idx, so the seed floor
+        # keeps its documented meaning, but only over positions from which a candidate could
+        # still verify inside the window; what the window bounds is where a *verified*
+        # candidate may end up. Without it a whitelist entry lying anywhere
         # in the read is a candidate: a rotation of a neighbouring component's entry, found in
         # that neighbour's region on every read of a library using it, or a chance lookalike
         # in the insert. Either matches exactly while this component's own damaged window is an
         # edit out, so it wins on edit distance outright -- no tie to break, no spacer
         # consulted, and a cell barcode read off sequence that is not the barcode.
         window_low, window_high = self.component_window(read, self.max_errors)
+        kmer_index = self.kmer_index
+        if not kmer_index or window_low >= window_high:
+            return []
 
         candidates: list[KmerCandidate] = []
         # To avoid redundant verification of same (barcode, position)
@@ -161,29 +168,45 @@ class KmerMatcher(MatcherBase):
         # that the spacers do resolve gets reported as unresolvable instead.
         verified_seen: set[tuple[str, int, int]] = set()
 
-        # Scan read for seed k-mers
-        for i in range(start_idx, len(read) - self.k + 1):
-            read_kmer = read[i : i + self.k]
+        k = self.k
+        max_errors = self.max_errors
+        min_possible_win = max(1, self._min_bc_len - max_errors)
+        scan_start = max(start_idx, window_low - max_errors)
+        scan_end = min(
+            len(read) - k,
+            window_high - min_possible_win + max_errors + max(0, self._max_bc_len - k),
+        )
 
-            if read_kmer in self.kmer_index:
-                for bc, bc_kmer_pos in self.kmer_index[read_kmer]:
-                    expected_start = i - bc_kmer_pos
-                    seed_key = (bc, expected_start)
+        # Scan read for seed k-mers within the feasible structural window
+        for i in range(scan_start, scan_end + 1):
+            hits = kmer_index.get(read[i : i + k])
+            if hits is None:
+                continue
 
-                    if seed_key in seeds_seen:
-                        continue
-                    seeds_seen.add(seed_key)
+            for bc, bc_kmer_pos in hits:
+                expected_start = i - bc_kmer_pos
+                bc_len = len(bc)
+                min_win_bc = bc_len - max_errors if bc_len > max_errors else 1
+                if (
+                    expected_start < window_low - max_errors
+                    or expected_start > window_high - min_win_bc + max_errors
+                ):
+                    continue
 
-                    is_valid, start, end, edit_dist = self.extend_and_verify(
-                        read, i, bc, bc_kmer_pos
-                    )
+                seed_key = (bc, expected_start)
+                if seed_key in seeds_seen:
+                    continue
+                seeds_seen.add(seed_key)
 
-                    if not is_valid or start < window_low or end > window_high:
-                        continue
+                is_valid, start, end, edit_dist = self.extend_and_verify(read, i, bc, bc_kmer_pos)
 
-                    if (bc, start, end) not in verified_seen:
-                        verified_seen.add((bc, start, end))
-                        candidates.append((bc, start, end, edit_dist))
+                if not is_valid or start < window_low or end > window_high:
+                    continue
+
+                verified_key = (bc, start, end)
+                if verified_key not in verified_seen:
+                    verified_seen.add(verified_key)
+                    candidates.append((bc, start, end, edit_dist))
 
         return candidates
 

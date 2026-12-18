@@ -24,3 +24,5 @@ Why an internal works the way it does, one topic per file.
   of gzip writers and the forked worker pool in `prepare-reads`.
 - [Barcode edit distance](design/barcode-edit-distance.md): the bit-vector distance, how its
   output was shown to be unchanged, and what its timings do and do not establish.
+- [Barcode matcher acceleration](design/matcher-acceleration.md): k-mer scan pruning,
+  alignment prefiltering, plan caching, exact-output checks, and fixture timings.

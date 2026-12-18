@@ -3,6 +3,7 @@ Tests for barcode matcher classes: MatcherBase, FixedPositionMatcher, KmerMatche
 """
 
 import logging
+import random
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -11,8 +12,13 @@ import pytest
 from assertpy import assert_that
 from Bio.Align import PairwiseAligner, PairwiseAlignments
 
-from carmack.barcode.barcode_utils import edit_distance
+from carmack.barcode.barcode_utils import (
+    edit_distance,
+    has_bounded_substring_match_precomputed,
+    precompute_myers_masks,
+)
 from carmack.barcode.extraction_dataclasses import BarcodeMatchAttempt, MatchMethod
+from carmack.barcode.hybrid_extractor import HybridExtractor
 from carmack.barcode.matchers.alignment_matcher import (
     GAP_OPEN_SCORE,
     MATCH_SCORE,
@@ -4336,3 +4342,193 @@ class TestAlignmentMatcher:
 
         assert_that(result.match).is_equal_to(barcode)
         assert_that(result.edit_distance).is_equal_to(0)
+
+
+def _scalar_semiglobal_within_budget(text: str, pattern: str, max_errors: int) -> bool:
+    """Reference O(|text| * |pattern|) semi-global Levenshtein DP (free start/end in text)."""
+    m = len(pattern)
+    if m <= max_errors:
+        return True
+    if not text:
+        return False
+    prev = list(range(m + 1))
+    for ch in text:
+        curr = [0] * (m + 1)
+        for i, pch in enumerate(pattern, 1):
+            cost = 0 if ch == pch else 1
+            curr[i] = min(prev[i] + 1, curr[i - 1] + 1, prev[i - 1] + cost)
+        if curr[m] <= max_errors:
+            return True
+        prev = curr
+    return False
+
+
+class TestMyersSubstringPrefilter:
+    """Oracle verification for precompute_myers_masks and has_bounded_substring_match_precomputed."""
+
+    def test_edge_cases_empty_and_budget_covering_pattern(self) -> None:
+        masks = precompute_myers_masks("ACGT")
+        assert_that(has_bounded_substring_match_precomputed("", masks, 4, 0)).is_false()
+        assert_that(has_bounded_substring_match_precomputed("", masks, 4, 4)).is_true()
+        assert_that(has_bounded_substring_match_precomputed("TTTT", masks, 4, 4)).is_true()
+        assert_that(has_bounded_substring_match_precomputed("ACGT", masks, 4, 0)).is_true()
+
+    def test_matches_scalar_semiglobal_oracle_on_seeded_random_inputs(self) -> None:
+        rng = random.Random(20261214)
+        for _ in range(300):
+            pat_len = rng.randint(4, 12)
+            pattern = "".join(rng.choices("ACGT", k=pat_len))
+            text = "".join(rng.choices("ACGT", k=rng.randint(0, 32)))
+            masks = precompute_myers_masks(pattern)
+            for budget in (0, 1, 2):
+                expected = _scalar_semiglobal_within_budget(text, pattern, budget)
+                actual = has_bounded_substring_match_precomputed(text, masks, pat_len, budget)
+                assert_that(actual).is_equal_to(expected)
+
+
+class TestMatcherAccelerationEquivalence:
+    """Verify accelerated matchers preserve exact output, determinism, and matcher contracts."""
+
+    def test_kmer_index_is_deterministic_across_whitelist_order(self) -> None:
+        chem = ChemistryCarmackCustomSeq10()
+        comp = chem.read_structure.get_component_by_name("BC3")
+        wl = chem.barcode_whitelists["BC3"]
+        fwd = KmerMatcher(wl, comp, chem, chem.max_errors.barcode)
+        rev = KmerMatcher(tuple(reversed(wl)), comp, chem, chem.max_errors.barcode)
+        assert_that(fwd.kmer_index).is_equal_to(rev.kmer_index)
+
+    @pytest.mark.parametrize("chemistry_cls", [ChemistryCarmackCustomSeq10, ChemistryHydrop])
+    def test_kmer_scan_pruning_matches_unpruned_scan(
+        self, chemistry_cls: type[ChemistryBase]
+    ) -> None:
+        chem = chemistry_cls()
+        whitelists = chem.barcode_whitelists
+        known = chem.read_structure.get_known_sequences()
+        s1 = known.get("PRIMER_C") or known.get("SPACER_1", "")
+        s2 = known.get("PRIMER_A") or known.get("SPACER_2", "")
+        bc3, bc2, bc1 = whitelists["BC3"][0], whitelists["BC2"][1], whitelists["BC1"][2]
+
+        reads = [
+            bc3 + s1 + bc2 + s2 + bc1 + "ACGTACGTACGT" * 3,
+            bc3[:4] + bc3[5:] + s1 + bc2 + s2 + bc1 + "ACGTACGTACGT" * 3,
+            bc3 + s1 + ("A" if bc2[0] != "A" else "C") + bc2[1:] + s2 + bc1 + "ACGT" * 8,
+            "T" * 120,
+            "A" * 20 + bc2 + "G" * 80,  # uncorroborated lone candidate away from expected start
+        ]
+
+        for comp in chem.read_structure.get_components_by_type(ReadComponentType.BARCODE):
+            matcher = KmerMatcher(whitelists[comp.name], comp, chem, chem.max_errors.barcode)
+            for read in reads:
+                window_low, window_high = matcher.component_window(read, matcher.max_errors)
+                # Naive full-read scan oracle
+                ref_candidates = []
+                seeds_seen: set[tuple[str, int]] = set()
+                verified_seen: set[tuple[str, int, int]] = set()
+                for i in range(0, len(read) - matcher.k + 1):
+                    for bc, bc_pos in matcher.kmer_index.get(read[i : i + matcher.k], ()):
+                        seed_key = (bc, i - bc_pos)
+                        if seed_key in seeds_seen:
+                            continue
+                        seeds_seen.add(seed_key)
+                        is_valid, start, end, ed = matcher.extend_and_verify(read, i, bc, bc_pos)
+                        if not is_valid or start < window_low or end > window_high:
+                            continue
+                        if (bc, start, end) not in verified_seen:
+                            verified_seen.add((bc, start, end))
+                            ref_candidates.append((bc, start, end, ed))
+
+                actual_candidates = matcher.collect_candidates(read, start_idx=0)
+                assert_that(actual_candidates).is_equal_to(ref_candidates)
+                assert_that(matcher.resolve_candidates(read, actual_candidates)).is_equal_to(
+                    matcher.resolve_candidates(read, ref_candidates)
+                )
+
+    def test_alignment_prefilter_matches_unfiltered_across_wildcards_ties_and_log_levels(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        chem = ChemistryHydrop()
+        comp = chem.read_structure.get_component_by_name("BC2")
+        wl = chem.barcode_whitelists["BC2"][:64] + ("ACGTNACGTN",)
+        matcher = AlignmentMatcher(wl, comp, chem, chem.max_errors.barcode)
+
+        known = chem.read_structure.get_known_sequences()
+        s1 = known["SPACER_1"]
+        s2 = known["SPACER_2"]
+        bc3 = chem.barcode_whitelists["BC3"][0]
+        bc2_a, bc2_b = wl[0], wl[1]
+        bc1 = chem.barcode_whitelists["BC1"][0]
+
+        reads = [
+            bc3 + s1 + bc2_a + s2 + bc1 + "ACGT" * 5,
+            bc3 + s1 + bc2_a[:3] + "N" + bc2_a[4:] + s2 + bc1 + "ACGT" * 5,
+            bc3 + s1 + "ACGTNACGTN" + s2 + bc1 + "ACGT" * 5,
+            bc3 + s1 + bc2_b[:4] + bc2_b[5:] + s2 + bc1 + "ACGT" * 5,
+            "T" * 100,
+        ]
+
+        # Build a reference matcher whose prefilter is disabled to compare against full alignment
+        ref_matcher = AlignmentMatcher(wl, comp, chem, chem.max_errors.barcode)
+        ref_matcher._pigeonhole_index = {}
+
+        for read in reads:
+            expected_candidates = ref_matcher.collect_candidates(read, start_idx=0)
+            expected_match = ref_matcher.match(read, start_idx=0)
+
+            with caplog.at_level(
+                logging.INFO, logger="carmack.barcode.matchers.alignment_matcher"
+            ):
+                info_candidates = matcher.collect_candidates(read, start_idx=0)
+                info_match = matcher.match(read, start_idx=0)
+
+            with caplog.at_level(
+                logging.DEBUG, logger="carmack.barcode.matchers.alignment_matcher"
+            ):
+                debug_candidates = matcher.collect_candidates(read, start_idx=0)
+                debug_match = matcher.match(read, start_idx=0)
+
+            assert_that(info_candidates).is_equal_to(expected_candidates)
+            assert_that(debug_candidates).is_equal_to(expected_candidates)
+            assert_that(info_match).is_equal_to(expected_match)
+            assert_that(debug_match).is_equal_to(expected_match)
+
+    @pytest.mark.parametrize("chemistry_cls", [ChemistryCarmackCustomSeq10, ChemistryHydrop])
+    def test_hybrid_extractor_handles_exact_indel_and_unmapped_reads(
+        self, chemistry_cls: type[ChemistryBase]
+    ) -> None:
+        chem = chemistry_cls()
+        whitelists = chem.barcode_whitelists
+        matchers: dict[MatchMethod, dict[str, MatcherBase]] = {
+            MatchMethod.EXACTMATCH: {},
+            MatchMethod.KMERMATCH: {},
+            MatchMethod.ALIGNMATCH: {},
+        }
+        for comp in chem.read_structure.get_components_by_type(ReadComponentType.BARCODE):
+            wl = whitelists[comp.name]
+            err = chem.max_errors.barcode
+            matchers[MatchMethod.EXACTMATCH][comp.name] = FixedPositionMatcher(wl, comp, chem)
+            matchers[MatchMethod.KMERMATCH][comp.name] = KmerMatcher(wl, comp, chem, err)
+            matchers[MatchMethod.ALIGNMATCH][comp.name] = AlignmentMatcher(wl, comp, chem, err)
+
+        extractor = HybridExtractor(chem, matchers)
+        bc3, bc2, bc1 = whitelists["BC3"][0], whitelists["BC2"][1], whitelists["BC1"][2]
+        known = chem.read_structure.get_known_sequences()
+        s1 = known.get("PRIMER_C") or known.get("SPACER_1", "")
+        s2 = known.get("PRIMER_A") or known.get("SPACER_2", "")
+
+        perfect_read = bc3 + s1 + bc2 + s2 + bc1 + "ACGTACGTACGT" * 3
+        res_perfect = extractor.process_read("r_perfect", perfect_read, "I" * len(perfect_read))
+        assert_that(res_perfect.success).is_true()
+        assert_that(res_perfect.is_perfect).is_true()
+        assert_that(res_perfect.full_barcode).is_equal_to(bc3 + bc2 + bc1)
+
+        indel_read = bc3[:4] + bc3[5:] + s1 + bc2 + s2 + bc1 + "ACGTACGTACGT" * 3
+        res_indel = extractor.process_read("r_indel", indel_read, "I" * len(indel_read))
+        assert_that(res_indel.success).is_true()
+        assert_that(res_indel.full_barcode).is_equal_to(bc3 + bc2 + bc1)
+
+        unmapped_read = "T" * 120
+        res_unmapped = extractor.process_read(
+            "r_unmapped", unmapped_read, "I" * len(unmapped_read)
+        )
+        assert_that(res_unmapped.success).is_false()
+        assert_that(res_unmapped.full_barcode).is_none()
