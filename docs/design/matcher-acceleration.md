@@ -39,10 +39,9 @@ golden output (#35, #79, #91).
 - Direct SHA-256 comparison of decompressed `extract-barcodes` outputs on the committed 2,000-read
   golden FASTQ files (`tests/data/golden/custom_seq_1_0_R1.fastq.gz` with shipped
   `carmack_custom_seq_1_0` chemistry and `tests/data/golden/hydrop_R1.fastq.gz` with shipped
-  `hydrop` chemistry) matched byte for byte between `main` (`9a8e5c4`), `#130` (`9a1037d`), and
-  this branch for `r1_annotated.fastq.gz`, `bc_valid.txt.gz`, `bc_all.txt.gz`, `bc_counts.csv`,
-  and the MultiQC payloads (aside from the single report timestamp line in `bc_stats.txt` and the
-  ambiguity-label wording already introduced by `#129` in `extraction_general_stats_mqc.json`).
+  `hydrop` chemistry) matched byte for byte between `main` before the bit-vector edit distance, `main` with it, and
+  this change for `r1_annotated.fastq.gz`, `bc_valid.txt.gz`, `bc_all.txt.gz`, `bc_counts.csv`,
+  and the MultiQC payloads (aside from the single report timestamp line in `bc_stats.txt`).
   - `custom_seq_1_0.r1_annotated.fastq.gz` (decompressed SHA-256 prefix): `9f9c4a37060e9778`
   - `hydrop.r1_annotated.fastq.gz` (decompressed SHA-256 prefix): `1b21f8847277f30c`
 
@@ -50,13 +49,14 @@ golden output (#35, #79, #91).
 
 Measured on Apple M5 Max (18 logical CPUs, 128 GiB RAM, macOS, Python 3.12.12, `MPLBACKEND=Agg`,
 single-threaded `gzip` fallback) using interleaved 3-repetition runs after one warmup per variant
-against clean worktrees of `origin/main` (`9a8e5c4`), `#130` (`9a1037d`), and this branch.
+against clean checkouts of `main` before the bit-vector edit distance (`main`), with it
+(`edit distance`), and with this change (`Branch`).
 
 ### End-to-end CLI (`python -m carmack extract-barcodes`)
 
 Includes Python interpreter startup, imports, pool setup, extraction, compression, and plotting.
 
-| Workload (2,000 reads) | Workers | `main` median (s) | `#130` median (s) | Branch median (s) | Speedup vs `main` | Speedup vs `#130` |
+| Workload (2,000 reads) | Workers | `main` median (s) | `edit distance` median (s) | Branch median (s) | Speedup vs `main` | Speedup vs `edit distance` |
 |---|---:|---:|---:|---:|---:|---:|
 | `custom_seq_1_0_R1.fastq.gz` | 1 | 32.045 | 8.886 | 2.862 | 11.20× | 3.11× |
 | `custom_seq_1_0_R1.fastq.gz` | 8 | 7.727 | 3.436 | 2.432 | 3.18× | 1.41× |
@@ -67,7 +67,7 @@ Includes Python interpreter startup, imports, pool setup, extraction, compressio
 Excludes interpreter startup and module import overhead; includes worker pool, compression, and
 report generation.
 
-| Workload (2,000 reads) | Workers | `main` median (s) | `#130` median (s) | Branch median (s) | Speedup vs `main` | Speedup vs `#130` |
+| Workload (2,000 reads) | Workers | `main` median (s) | `edit distance` median (s) | Branch median (s) | Speedup vs `main` | Speedup vs `edit distance` |
 |---|---:|---:|---:|---:|---:|---:|
 | `custom_seq_1_0_R1.fastq.gz` | 1 | 31.522 | 7.372 | 1.462 | 21.56× | 5.04× |
 | `custom_seq_1_0_R1.fastq.gz` | 8 | 6.051 | 2.041 | 1.078 | 5.61× | 1.89× |

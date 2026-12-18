@@ -143,9 +143,10 @@ class KmerMatcher(MatcherBase):
             )
 
         # How far the declared layout can have moved this component, which is the whole of
-        # where a candidate for it may sit. Seeds are still scanned over the whole read from
-        # start_idx, so the seed floor keeps its documented meaning; what the window bounds is
-        # where a *verified* candidate may end up. Without it a whitelist entry lying anywhere
+        # where a candidate for it may sit. Seeds are scanned from start_idx, so the seed floor
+        # keeps its documented meaning, but only over positions from which a candidate could
+        # still verify inside the window; what the window bounds is where a *verified*
+        # candidate may end up. Without it a whitelist entry lying anywhere
         # in the read is a candidate: a rotation of a neighbouring component's entry, found in
         # that neighbour's region on every read of a library using it, or a chance lookalike
         # in the insert. Either matches exactly while this component's own damaged window is an
