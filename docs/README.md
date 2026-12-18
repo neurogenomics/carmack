@@ -4,6 +4,8 @@ Start with the top-level [`README.md`](../README.md) for installation and CLI us
 
 ## Contributing
 
+- [Contributing rules](../CONTRIBUTING.md): issues, pull requests, commits, versions
+  and public-repository hygiene.
 - [Development](development.md): setup, git hooks, code style, running the tests, and the
   golden output baseline.
 
