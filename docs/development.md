@@ -29,7 +29,9 @@ using the config in `pyproject.toml`. Install the dev tools with
 
 CI enforces a 1 MB limit on tracked files via `check-added-large-files`
 (`.pre-commit-config.yaml`), with an explicit allowlist for the three existing
-BAM/BAI fixtures over 1 MB. Run it locally with:
+BAM/BAI fixtures over 1 MB. Because `.githooks/pre-commit` only runs `isort` and
+`black`, this size check runs automatically in CI rather than on local commits;
+run it manually (after `pip install -e ".[dev]"`) with:
 
 ```sh
 pre-commit run check-added-large-files --all-files
