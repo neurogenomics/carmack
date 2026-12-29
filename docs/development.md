@@ -102,3 +102,10 @@ The pairing iterator compares the first whitespace-delimited token of each heade
 including any mate suffix. A blank header has an empty identifier. The full header passes
 through unchanged so the worker can decode annotations once. Check this contract with
 `python -m pytest tests/test_read_preparer.py tests/test_golden_outputs.py`.
+
+## CLI startup
+
+Keep plotting and cell calling imports inside their command handlers. A workflow
+can invoke `carmack --version` for every task, including stages that never plot
+or compute a cell matrix. Run `python -m pytest tests/test_cli.py` to test
+metadata commands in a fresh interpreter and dispatch to both handlers.
