@@ -95,3 +95,29 @@ Everything else goes under `docs/`:
 - `docs/design/<topic>.md` records why an internal works the way it does, one file per
   topic. Add a new file rather than growing an existing one, and link it from
   [`docs/README.md`](README.md).
+
+## Native barcode extraction
+
+The Linux image builds the barcode engine from `carmack/native/blood` with Blood 0.0.26
+and verifies the compiler archive against the platform digest recorded in the Dockerfile.
+The compiler is absent from the runtime image. The container sets `CARMACK_NATIVE_BIN` to
+the compiled executable. Set it to `0` to run Python. A normal Python installation needs
+no compiler and uses Python unless a native executable is explicitly provided or packaged.
+
+For a source checkout with Blood 0.0.26 on PATH, run from the project root
+
+```sh
+export CARMACK_NATIVE_BIN="$PWD/carmack/native/blood/carmack-blood"
+(cd carmack/native/blood && blood check && blood lint && blood test && blood build --opt 3 -o "$CARMACK_NATIVE_BIN")
+python -m pytest tests/test_native_backend.py
+python -m pytest tests/test_golden_outputs.py -k golden
+CARMACK_NATIVE_BIN=0 python -m pytest
+```
+
+The native path requires POSIX named pipes and uses the same compression tools as
+the Python path. The Python caller passes the resolved layout and whitelists as data.
+The native program processes bounded batches in order and returns the read count with
+the extraction statistics. For gzip and plain files, construction checks only the first
+record for emptiness. Explicitly reading the total or requesting the Python batch size
+before extraction can still require a full pass. LZ4 retains the initial count.
+UMI extraction, target assignment and read preparation still run in Python.

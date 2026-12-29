@@ -190,3 +190,25 @@ class TestNativeBackendParity:
             str(CUSTOM_SMALL_R1), chemistry_name="carmack_custom_seq_1_0", n_workers=4
         ).extract_barcodes(output_dir=str(out4), prefix="sample")
         self._assert_outputs_identical(out1, out4)
+
+
+class TestNativeInput:
+    @pytest.mark.parametrize("compressed", [True, False])
+    def test_native_counts_during_extraction(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool
+    ) -> None:
+        if resolve_native_binary() is None:
+            pytest.skip("requires the native binary")
+        from carmack.io.fastq_file import FastqFile
+
+        def no_scan(self: FastqFile) -> int:
+            raise AssertionError("unexpected extra pass over the FASTQ")
+
+        monkeypatch.setattr(FastqFile, "reads_count", property(no_scan))
+        data = gzip.decompress(CUSTOM_SMALL_R1.read_bytes())
+        path = tmp_path / ("reads.fastq.gz" if compressed else "reads.fastq")
+        path.write_bytes(gzip.compress(data) if compressed else data)
+        extractor = BarcodeExtractor(str(path), "carmack_custom_seq_1_0", n_workers=2)
+        extractor.extract_barcodes(str(tmp_path), "sample")
+        assert_that(extractor.total_reads).is_equal_to(len(data.splitlines()) // 4)
+        assert_that(extractor.batch_size).is_equal_to(extractor.calc_batch_size())

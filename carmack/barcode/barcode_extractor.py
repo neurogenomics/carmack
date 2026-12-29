@@ -1,7 +1,8 @@
+import gzip
 import logging
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor
-from functools import partial
+from functools import cached_property, partial
 from math import ceil
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from carmack.barcode.native_backend import resolve_native_binary, run_native_ext
 from carmack.chemistry.annotation import format_span, position_key
 from carmack.chemistry.chemistry_factory import ChemistryFactory
 from carmack.chemistry.read_component import ReadComponentType
-from carmack.io.fastq_file import FastqFile
+from carmack.io.fastq_file import LINES_PER_READ, FastqFile
 from carmack.io.gzip_file import GzipFile
 from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
@@ -56,13 +57,19 @@ class BarcodeExtractor:
         self.n_workers = n_workers
         self.fast = fast
 
-        # Check reads
-        self.total_reads = self.fastq.reads_count
-        if self.total_reads == 0:
+        # Native extraction reports its own total. Probe just one record to preserve
+        # the constructor's empty-file error without decompressing the whole lane twice.
+        if resolve_native_binary() is not None and self.fastq.compressor in (None, "gzip"):
+            opener = gzip.open if self.fastq.compressor else open
+            with opener(fastq_file, "rb") as stream:
+                empty = any(not stream.readline() for _ in range(LINES_PER_READ))
+        else:
+            empty = self.total_reads == 0
+        if empty:
             raise ValueError(f"No reads found in FASTQ file: {fastq_file}")
 
-        # Determine ideal batch size based on total reads and number of workers, but allow override
-        self.batch_size = batch_size or self.calc_batch_size()
+        if batch_size:
+            self.batch_size = batch_size
 
         # Get chemistry
         self.chemistry = ChemistryFactory.get_chemistry(chemistry_name)
@@ -73,8 +80,18 @@ class BarcodeExtractor:
 
         log.debug(f"BarcodeExtractor initialized for {fastq_file}")
         log.debug(
-            f"Parameters: chemistry={chemistry_name}, kmer_size={self.kmer_size}, batch_size={self.batch_size}, workers={self.n_workers}, fast={self.fast}"
+            f"Parameters: chemistry={chemistry_name}, kmer_size={self.kmer_size}, batch_size={batch_size}, workers={self.n_workers}, fast={self.fast}"
         )
+
+    @cached_property
+    def total_reads(self) -> int:
+        """Count on demand when a caller asks before extraction."""
+        return self.fastq.reads_count
+
+    @cached_property
+    def batch_size(self) -> int:
+        """Size Python batches only when the caller needs them."""
+        return self.calc_batch_size()
 
     def calc_batch_size(self) -> int:
         """
@@ -205,6 +222,7 @@ class BarcodeExtractor:
                 bc_valid_path=bc_valid_path,
                 bc_annotated_path=bc_annotated_path,
             )
+            self.total_reads = ex_stats.overall.total_reads
         else:
             stats_acc = ExtractionStatsAccumulator(self.matchers)
 

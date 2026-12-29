@@ -1,5 +1,32 @@
 # syntax=docker/dockerfile:1
 
+# Keep the compiler out of the test and runtime images. Pin the archive by digest
+# so a replacement asset cannot silently change the native matcher.
+FROM ubuntu:24.04 AS blood-builder
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "$TARGETARCH" in \
+        amd64) arch=x86_64; digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;; \
+        arm64) arch=arm64; digest=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;; \
+        *) echo "Unsupported Blood target $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    mkdir /opt/blood; \
+    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-$arch.tar.gz" -o /tmp/blood.tar.gz; \
+    echo "$digest  /tmp/blood.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood
+WORKDIR /src
+COPY carmack/native/blood/*.blood ./
+ENV BLOOD_CC=clang BLOOD_DB=/tmp/blood-db
+RUN set -eu; \
+    mkdir -m 700 "$BLOOD_DB"; \
+    compiler=$(find /opt/blood -type f -name blood -print -quit); \
+    test -x "$compiler"; \
+    export BLOOD_HOME="$(dirname "$compiler")"; \
+    "$compiler" check; "$compiler" lint; "$compiler" test; \
+    "$compiler" build --opt 3 -o /opt/carmack-blood
+
 ########################################################################
 # base: the interpreter and the dependencies that cannot come from PyPI
 ########################################################################
@@ -41,6 +68,9 @@ WORKDIR /opt/carmack
 # installed: the package and its dependencies, with the source still present
 ########################################################################
 FROM base AS installed
+
+COPY --from=blood-builder --chmod=0755 /opt/carmack-blood /usr/local/bin/carmack-blood
+ENV CARMACK_NATIVE_BIN=/usr/local/bin/carmack-blood
 
 LABEL org.opencontainers.image.title="carmack" \
       org.opencontainers.image.description="Single-cell multiomic tools" \
@@ -92,6 +122,7 @@ FROM installed AS runtime
 RUN rm -rf carmack \
     && carmack --help > /dev/null \
     && python -c "import carmack, pathlib; assert 'site-packages' in carmack.__file__, carmack.__file__" \
+    && python -c "from carmack.barcode.native_backend import resolve_native_binary; assert resolve_native_binary() is not None" \
     && ps --version > /dev/null
 
 CMD ["bash"]
