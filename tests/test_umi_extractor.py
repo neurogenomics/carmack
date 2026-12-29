@@ -9,6 +9,7 @@ wiring.
 """
 
 import gzip
+import os
 from pathlib import Path
 from unittest import mock
 
@@ -843,3 +844,68 @@ class TestExtractUmisHeaderValidation:
 
         with pytest.raises(ValueError, match="BC1_POS"):
             extractor.extract_umis(output_dir=str(tmp_path), prefix="out")
+
+
+class TestUmiNative:
+    def test_streaming_annotations(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+        from tests.utils import strip_report_run_details
+
+        binary = os.environ.get("CARMACK_NATIVE_UMI_BIN")
+        if not binary or binary == "0":
+            pytest.skip("requires native UMI executable")
+        data = [
+            make_read("unknown", "N" * UMI_LENGTH, 2),
+            make_read("run", "A" * UMI_LENGTH, 7),
+            ("missing", "AC", "II"),
+            (make_read_header("short"), "T", "I"),
+        ]
+        src = tmp_path / "reads.fastq.gz"
+        with gzip.open(src, "wt") as f:
+            for header, seq, quality in data:
+                f.write(f"@{header}\n{seq}\n+\n{quality}\n")
+        py, native = tmp_path / "py", tmp_path / "native"
+        py.mkdir()
+        native.mkdir()
+        monkeypatch.setenv("CARMACK_NATIVE_UMI_BIN", "0")
+        expected = UmiExtractor(str(src), "carmack_custom_seq_1_0").extract_umis(str(py), "s")
+        monkeypatch.setenv("CARMACK_NATIVE_UMI_BIN", binary)
+        with mock.patch.object(ReadAnnotation, "parse", wraps=ReadAnnotation.parse) as parse:
+            observed = UmiExtractor(str(src), "carmack_custom_seq_1_0").extract_umis(
+                str(native), "s"
+            )
+        assert_that(parse.call_count).is_equal_to(1)
+        assert_that(observed).is_equal_to(expected)
+        assert_that(observed.accepted).is_equal_to(2)
+        assert_that(observed.truncated).is_equal_to(1)
+        assert_that(observed.missing_left_anchor).is_equal_to(1)
+        assert_that(sorted(p.name for p in native.iterdir())).is_equal_to(
+            sorted(p.name for p in py.iterdir())
+        )
+        for path in py.iterdir():
+            other = native / path.name
+            if path.suffix == ".gz":
+                assert_that(gzip.decompress(other.read_bytes())).is_equal_to(
+                    gzip.decompress(path.read_bytes())
+                )
+            else:
+                assert_that(strip_report_run_details(other.read_text())).is_equal_to(
+                    strip_report_run_details(path.read_text())
+                )
+
+    def test_duplicate_and_existing_tags_use_canonical_rendering(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+
+        binary = os.environ.get("CARMACK_NATIVE_UMI_BIN")
+        if not binary or binary == "0":
+            pytest.skip("requires native UMI executable")
+        src = tmp_path / "reads.fastq.gz"
+        header, seq, quality = make_read("read", "N" * UMI_LENGTH, 2)
+        write_fastq(src, [(header + " old=1 extra old=2 UMI=stale", seq, quality)])
+        for backend, value in (("python", "0"), ("native", binary)):
+            monkeypatch.setenv("CARMACK_NATIVE_UMI_BIN", value)
+            UmiExtractor(str(src), CHEMISTRY).extract_umis(str(tmp_path), backend)
+        actual = read_fastq(tmp_path / "native.r1_umi.fastq.gz")
+        assert_that(actual).is_equal_to(read_fastq(tmp_path / "python.r1_umi.fastq.gz"))
+        assert_that(actual[0][0]).contains("old=2").does_not_contain("stale")

@@ -49,4 +49,4 @@ jobs:
           docker run --rm carmack:test python -c "from carmack.barcode.native_backend import resolve_native_binary; assert resolve_native_binary() is not None"
           docker run --rm carmack:test
           docker run --rm carmack:test python -m pytest tests/test_golden_outputs.py -k golden
-          docker run --rm -e CARMACK_NATIVE_BIN=0 carmack:test
+          docker run --rm -e CARMACK_NATIVE_BIN=0 -e CARMACK_NATIVE_UMI_BIN=0 carmack:test

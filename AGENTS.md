@@ -29,3 +29,6 @@ For changes to barcode extraction, follow the native and Python checks in
 [docs/development.md](docs/development.md#native-barcode-extraction). Run the native tests
 with a built executable and check the skip count. Never regenerate expected outputs for
 a performance change.
+
+For UMI changes, enable the UMI executable separately and check the canonical and general
+header paths as described in the UMI extraction section of the development guide.
