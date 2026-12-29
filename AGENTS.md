@@ -19,3 +19,6 @@ docs go is in `docs/development.md` ("Documentation").
 - Run the suite after each change (`docs/development.md`, "Running the tests").
 - `git add -p` is interactive and unavailable; to split one file's hunks across commits, stage a
   filtered patch with `git apply --cached`.
+
+- For changes to mate lookup, keep the first-token semantics of
+  `ReadAnnotation.parse` and run the read-preparer and golden tests.

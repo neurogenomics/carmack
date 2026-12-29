@@ -95,3 +95,10 @@ Everything else goes under `docs/`:
 - `docs/design/<topic>.md` records why an internal works the way it does, one file per
   topic. Add a new file rather than growing an existing one, and link it from
   [`docs/README.md`](README.md).
+
+## Paired read lookup
+
+The pairing iterator compares the first whitespace-delimited token of each header,
+including any mate suffix. A blank header has an empty identifier. The full header passes
+through unchanged so the worker can decode annotations once. Check this contract with
+`python -m pytest tests/test_read_preparer.py tests/test_golden_outputs.py`.
