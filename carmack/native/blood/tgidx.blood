@@ -8,14 +8,6 @@ pub struct AnchorRun {
     end: u64
 }
 
-pub struct TgidxResult {
-    assigned: bool
-    has_span: bool
-    wl_idx: u64
-    start: u64
-    end: u64
-}
-
 priv fn homopolymer_run_length(seq: [u8], pos: u64, base: u8) -> u64 {
     let i = pos
     while i < seq.len() && seq[i] == base {
@@ -68,63 +60,9 @@ pub fn locate_anchor_run(seq: [u8], expected_start: u64, base: u8, min_run: u64)
     AnchorRun { start: expected_start, end: expected_start }
 }
 
-pub fn assign_tgidx_scratch(
-    read: [u8],
-    anchor_bc_end: u64,
-    spec: carmack_blood.spec.TgidxSpec,
-    matcher: carmack_blood.matchers.KmerMatcher,
-    mut sc: carmack_blood.matchers.MatcherScratch,
-    mut atts: Vec<carmack_blood.matchers.MatchAttempt>,
-) -> TgidxResult {
-    if !spec.enabled {
-        return TgidxResult { assigned: false, has_span: false, wl_idx: 0u64, start: 0u64, end: 0u64 }
-    }
-    let exp_i = anchor_bc_end.to_i64() + spec.run_offset
-    if exp_i < 0i64 {
-        return TgidxResult { assigned: false, has_span: false, wl_idx: 0u64, start: 0u64, end: 0u64 }
-    }
-    let exp_start = exp_i.to_u64()
-    let run = locate_anchor_run(read, exp_start, spec.anchor_base, spec.anchor_min_run)
-    if run.end - run.start < spec.anchor_min_run {
-        return TgidxResult { assigned: false, has_span: false, wl_idx: 0u64, start: 0u64, end: 0u64 }
-    }
 
-    let rlen = read.len()
-    let left_i = run.end.to_i64() - spec.max_leading_anchor.to_i64() - spec.max_errors.to_i64()
-    let win_lo: u64 = if left_i > 0i64 { left_i.to_u64() } else { 0u64 }
-    let win_hi: u64 = run.end + spec.length + spec.max_errors
-    if win_hi > rlen { win_hi = rlen }
-    if win_lo >= win_hi {
-        return TgidxResult { assigned: false, has_span: false, wl_idx: 0u64, start: 0u64, end: 0u64 }
-    }
-    let floor_k = if spec.k >= (spec.length - spec.max_errors) { spec.k } else { spec.length - spec.max_errors }
-    let win = read[win_lo..win_hi]
-    if win.len() < floor_k {
-        return TgidxResult { assigned: false, has_span: false, wl_idx: 0u64, start: 0u64, end: 0u64 }
-    }
-
-    carmack_blood.matchers.match_kmer_into(matcher, win, 0u64, mut sc, mut atts)
-    if atts.len() == 1u64 && atts[0].matched && atts[0].has_idx {
-        let a = atts[0]
-        TgidxResult {
-            assigned: true,
-            has_span: true,
-            wl_idx: a.bc_idx.to_u64(),
-            start: win_lo + a.start,
-            end: win_lo + a.end,
-        }
-    } else {
-        TgidxResult { assigned: false, has_span: false, wl_idx: 0u64, start: 0u64, end: 0u64 }
-    }
-}
-
-pub fn assign_tgidx(
-    read: [u8],
-    anchor_bc_end: u64,
-    spec: carmack_blood.spec.TgidxSpec,
-    matcher: carmack_blood.matchers.KmerMatcher,
-) -> TgidxResult {
-    let sc = carmack_blood.matchers.new_matcher_scratch()
-    let atts: Vec<carmack_blood.matchers.MatchAttempt> = []
-    assign_tgidx_scratch(read, anchor_bc_end, spec, matcher, mut sc, mut atts)
+test "a short unshifted run still defines the start of the window" {
+    let run = locate_anchor_run(b"NCGTA", 2u64, 'G', 3u64)
+    assert run.start == 2u64
+    assert run.end == 3u64
 }

@@ -72,6 +72,7 @@ FROM base AS installed
 COPY --from=blood-builder --chmod=0755 /opt/carmack-blood /usr/local/bin/carmack-blood
 ENV CARMACK_NATIVE_BIN=/usr/local/bin/carmack-blood
 ENV CARMACK_NATIVE_UMI_BIN=/usr/local/bin/carmack-blood
+ENV CARMACK_NATIVE_TARGET_BIN=/usr/local/bin/carmack-blood
 
 LABEL org.opencontainers.image.title="carmack" \
       org.opencontainers.image.description="Single-cell multiomic tools" \

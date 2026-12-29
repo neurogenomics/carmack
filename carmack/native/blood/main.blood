@@ -946,7 +946,7 @@ priv fn run_extract_barcodes(cfg: ExtractConfig) -> u8 needs { std.sys.Fs, std.s
     0u8
 }
 
-priv struct UmiLayout {
+priv struct AnnotationLayout {
     anchor: Vec<u8>
     name: Vec<u8>
     pos: Vec<u8>
@@ -973,10 +973,10 @@ priv fn decimal(field: [u8]) -> u64 fails { std.Malformed } {
     x
 }
 
-priv fn umi_record(
-    layout: UmiLayout, h: [u8], seq: [u8], qual: [u8],
-    mut stats: UmiStats, mut out: std.bytes.Bytes, mut keys: Vec<u64>,
-) fails { std.Malformed } {
+priv fn anchor_end(
+    layout: AnnotationLayout, h: [u8], seq: [u8], qual: [u8], mut keys: Vec<u64>,
+) -> u64 fails { std.Malformed } {
+    if seq.len() != qual.len() { fail std.Malformed { at: seq.len() } }
     // Only reuse headers the Python renderer would emit verbatim: a single
     // space per token, comments before tags, no repeated or overwritten keys.
     for i in 0..h.len() {
@@ -1024,8 +1024,19 @@ priv fn umi_record(
         if b == h.len() { break }
         a = b + 1u64
     }
+    // Coordinates are restricted to 18 digits by decimal().
+    if seen { end } else { MISSING }
+}
+
+priv const MISSING: u64 = 1000000000000000000u64
+
+priv fn umi_record(
+    layout: AnnotationLayout, h: [u8], seq: [u8], qual: [u8],
+    mut stats: UmiStats, mut out: std.bytes.Bytes, mut keys: Vec<u64>,
+) fails { std.Malformed } {
+    let end = anchor_end(layout, h, seq, qual, mut keys)?
     stats.total += 1u64
-    if !seen { stats.missing += 1u64; return }
+    if end == MISSING { stats.missing += 1u64; return }
     if end > seq.len() || layout.offset > seq.len() - end {
         stats.short += 1u64
         return
@@ -1061,7 +1072,7 @@ priv fn umi_record(
 priv fn run_umi(spec: str, summary: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let raw = std.sys.Fs.read_regular_bounded(spec, 1048576u64)?
     let root = std.json.Cursor.new(raw.view_of())
-    let layout = UmiLayout {
+    let layout = AnnotationLayout {
         anchor: std.bytes.of_str(root.field("anchor")?.as_str()?),
         name: std.bytes.of_str(root.field("name")?.as_str()?),
         pos: std.bytes.of_str(root.field("pos")?.as_str()?),
@@ -1114,6 +1125,14 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 3u64 && args[0] == "extract-umis" {
             run_umi(args[1], args[2]) catch {
+                std.Malformed { .. } => { return 4u8 }
+                std.json.Bad { .. } => { return 2u8 }
+                std.sys.IoError { .. } => { return 1u8 }
+            }
+            return 0u8
+        }
+        if args.len() == 3u64 && args[0] == "assign-targets" {
+            run_targets(args[1], args[2]) catch {
                 std.Malformed { .. } => { return 4u8 }
                 std.json.Bad { .. } => { return 2u8 }
                 std.sys.IoError { .. } => { return 1u8 }
@@ -1206,4 +1225,121 @@ pub fn main() -> u8 {
         }
         rc
     }
+}
+
+priv fn bump(mut counts: Vec<u64>, index: u64) {
+    while counts.len() <= index { counts.push(0u64) }
+    counts[index] += 1u64
+}
+
+priv fn write_bins(mut out: std.bytes.Bytes, bins: [u64]) {
+    out.push_str(",[")
+    for i in 0..bins.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_u64(bins[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn run_targets(spec: str, summary: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let raw = std.sys.Fs.read_regular_bounded(spec, 1048576u64)?
+    let root = std.json.Cursor.new(raw.view_of())
+    let layout = AnnotationLayout {
+        anchor: std.bytes.of_str(root.field("anchor")?.as_str()?),
+        name: std.bytes.of_str(root.field("name")?.as_str()?),
+        pos: std.bytes.of_str(root.field("pos")?.as_str()?),
+        length: root.field("length")?.as_u64()?,
+        offset: root.field("offset")?.as_u64()?,
+        base: root.field("base")?.as_u64()?,
+    }
+    let k = root.field("k")?.as_u64()?
+    let errors = root.field("errors")?.as_u64()?
+    let min_run = root.field("minimum")?.as_u64()?
+    let lead = root.field("leading")?.as_u64()?
+    let none = std.bytes.of_str(root.field("none")?.as_str()?)
+    let wl: Vec<Vec<u8>> = []
+    let items = root.field("targets")?
+    while items.next_elem()? is .Some(item) { wl.push(std.bytes.of_str(item.as_str()?)) }
+    if errors >= layout.length || k == 0u64 || wl.len() != 1u64 { fail std.Malformed { at: 0u64 } }
+    let spacer = carmack_blood.spec.SpacerSpec { name: "", sequence: [], active: false }
+    let matcher = carmack_blood.matchers.build_kmer_matcher_raw(0u64, false, 0u64, layout.length,
+        false, 0u64, spacer.clone(), move spacer, move wl, k, errors)
+    let scratch = carmack_blood.matchers.new_matcher_scratch()
+    let attempts: Vec<carmack_blood.matchers.MatchAttempt> = []
+    let keys: Vec<u64> = []
+    let runs: Vec<u64> = []
+    let edits: Vec<u64> = []
+    let missing = 0u64
+    let short = 0u64
+    let misses = 0u64
+    let total = 0u64
+    let buf = std.bytes.Bytes.with_capacity(1048576u64)
+    let out = std.bytes.Bytes.with_capacity(1048576u64)
+    let spans: Vec<ReadSpan> = []
+    let eof = false
+    while true {
+        if !eof { eof = std.sys.Stdio.read_in(mut buf)? == 0u64 }
+        if buf.len() == 0u64 { break }
+        let used = parse_complete_records(buf.view_of(), buf.len(), eof, mut spans)?
+        for i in 0..spans.len() {
+            let s = spans[i]
+            let h = buf.view_range(s.hdr_s, s.hdr_e)
+            let seq = buf.view_range(s.seq_s, s.seq_e)
+            let qual = buf.view_range(s.qual_s, s.qual_e)
+            let end = anchor_end(layout, h, seq, qual, mut keys)?
+            total += 1u64
+            out.push_byte('@')
+            out.push_bytes(h)
+            out.push_byte(' ')
+            out.push_bytes(layout.name.view_of())
+            out.push_byte('=')
+            let assigned = false
+            if end == MISSING {
+                missing += 1u64
+            } else {
+                let run = carmack_blood.tgidx.locate_anchor_run(seq, end + layout.offset, layout.base.to_u8(), min_run)
+                bump(mut runs, run.end - run.start)
+                let lo = if run.end > lead + errors { run.end - lead - errors } else { 0u64 }
+                let hi = run.end + layout.length + errors
+                if hi > seq.len() { hi = seq.len() }
+                if hi <= lo || hi - lo < k || hi - lo < layout.length - errors {
+                    short += 1u64
+                } else {
+                    carmack_blood.matchers.match_kmer_into(matcher, seq[lo..hi], 0u64, mut scratch, mut attempts)
+                    if attempts.len() == 1u64 && attempts[0].matched && attempts[0].has_idx && attempts[0].has_ed {
+                        let hit = attempts[0]
+                        bump(mut edits, hit.edit_dist)
+                        out.push_bytes(matcher.whitelist[0].view_of())
+                        out.push_byte(' ')
+                        out.push_bytes(layout.pos.view_of())
+                        out.push_byte('=')
+                        out.push_u64(lo + hit.start)
+                        out.push_byte(':')
+                        out.push_u64(lo + hit.end)
+                        assigned = true
+                    } else { misses += 1u64 }
+                }
+            }
+            if !assigned { out.push_bytes(none.view_of()) }
+            out.push_byte('\n')
+            out.push_bytes(seq)
+            out.push_str("\n+\n")
+            out.push_bytes(qual)
+            out.push_byte('\n')
+        }
+        if out.len() > 0u64 { std.sys.Stdio.write_out(out.view_of())?; out.clear() }
+        buf.consume(used)
+    }
+    out.push_byte('[')
+    out.push_u64(total)
+    out.push_byte(',')
+    out.push_u64(missing)
+    out.push_byte(',')
+    out.push_u64(short)
+    out.push_byte(',')
+    out.push_u64(misses)
+    write_bins(mut out, runs.view_of())
+    write_bins(mut out, edits.view_of())
+    out.push_byte(']')
+    std.sys.Fs.write_atomic(summary, out.view_of())?
 }

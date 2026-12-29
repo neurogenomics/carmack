@@ -32,3 +32,6 @@ a performance change.
 
 For UMI changes, enable the UMI executable separately and check the canonical and general
 header paths as described in the UMI extraction section of the development guide.
+
+Target assignment shares the annotation stream with UMI extraction. Test both native and
+Python paths when changing the stream. See the target assignment notes in the development guide.
