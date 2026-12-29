@@ -22,3 +22,5 @@ docs go is in `docs/development.md` ("Documentation").
 
 - For changes to mate lookup, keep the first-token semantics of
   `ReadAnnotation.parse` and run the read-preparer and golden tests.
+- Keep CLI help and version independent of plotting and cell calling imports.
+  Run the fresh-interpreter checks in `tests/test_cli.py` when changing dispatch.
