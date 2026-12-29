@@ -20,6 +20,9 @@ docs go is in `docs/development.md` ("Documentation").
 - `git add -p` is interactive and unavailable; to split one file's hunks across commits, stage a
   filtered patch with `git apply --cached`.
 
+- For changes to mate lookup, keep the first-token semantics of
+  `ReadAnnotation.parse` and run the read-preparer and golden tests.
+
 For changes to barcode extraction, follow the native and Python checks in
 [docs/development.md](docs/development.md#native-barcode-extraction). Run the native tests
 with a built executable and check the skip count. Never regenerate expected outputs for

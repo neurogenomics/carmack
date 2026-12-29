@@ -4195,3 +4195,12 @@ class TestReadPreparerMultiTargetGoldenEndToEnd:
                 *(f"{target}\t{written[target]}" for target in sorted(written)),
             ]
         )
+
+
+class TestMateLookup:
+    @pytest.mark.parametrize("name", ["read", "read/1", "id=42", ""])
+    def test_pairs_by_first_token_without_decoding_tags(self, name: str) -> None:
+        left = (f"  {name}\tCB=ACGT duplicate=a duplicate=b" if name else " ", "A", "I")
+        right = (f"{name} 2:N:0" if name else "\t", "T", "I")
+        with mock.patch.object(ReadAnnotation, "parse", side_effect=AssertionError):
+            assert_that(list(iter_paired_reads([left], [right]))).is_equal_to([(left, right)])

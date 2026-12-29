@@ -96,6 +96,13 @@ Everything else goes under `docs/`:
   topic. Add a new file rather than growing an existing one, and link it from
   [`docs/README.md`](README.md).
 
+## Paired read lookup
+
+The pairing iterator compares the first whitespace-delimited token of each header,
+including any mate suffix. A blank header has an empty identifier. The full header passes
+through unchanged so the worker can decode annotations once. Check this contract with
+`python -m pytest tests/test_read_preparer.py tests/test_golden_outputs.py`.
+
 ## Native barcode extraction
 
 The Linux image builds the barcode engine from `carmack/native/blood` with Blood 0.0.26
@@ -120,7 +127,7 @@ The native program processes bounded batches in order and returns the read count
 the extraction statistics. For gzip and plain files, construction checks only the first
 record for emptiness. Explicitly reading the total or requesting the Python batch size
 before extraction can still require a full pass. LZ4 retains the initial count.
-Target assignment and read preparation still run in Python.
+Read preparation runs in Python.
 
 ### UMI extraction
 
