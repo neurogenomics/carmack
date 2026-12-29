@@ -10,13 +10,17 @@ from pathlib import Path
 import pytest
 from assertpy import assert_that
 
+from carmack.assign_targets.target_assigner import TargetAssigner
 from carmack.barcode.barcode_extractor import BarcodeExtractor
 from carmack.barcode.native_backend import NATIVE_BIN_ENV, resolve_native_binary
 from carmack.chemistry.chemistry_factory import ChemistryFactory
 from carmack.chemistry.read_component import ReadComponentType
+from carmack.prepare_reads.read_preparer import ReadPreparer
+from carmack.umi.umi_extractor import UmiExtractor
 from tests.utils import strip_report_run_details
 
 CUSTOM_SMALL_R1 = Path("tests/data/golden/custom_seq_1_0_small_R1.fastq.gz")
+CUSTOM_SMALL_R2 = Path("tests/data/golden/custom_seq_1_0_small_R2.fastq.gz")
 HYDROP_SMALL_R1 = Path("tests/data/golden/hydrop_small_R1.fastq.gz")
 
 
@@ -99,11 +103,11 @@ class TestNativeBackendParity:
         assert_that(native_files).is_equal_to(py_files)
 
         for name in py_files:
-            if name.endswith(".bc_stats.txt"):
+            if name.endswith("_stats.txt"):
                 py_text = strip_report_run_details((py_dir / name).read_text())
                 native_text = strip_report_run_details((native_dir / name).read_text())
                 assert_that(native_text).described_as(name).is_equal_to(py_text)
-            elif name.endswith("_mqc.json"):
+            elif name.endswith(".json"):
                 assert_that(json.loads((native_dir / name).read_text())).described_as(
                     name
                 ).is_equal_to(json.loads((py_dir / name).read_text()))
@@ -190,3 +194,78 @@ class TestNativeBackendParity:
             str(CUSTOM_SMALL_R1), chemistry_name="carmack_custom_seq_1_0", n_workers=4
         ).extract_barcodes(output_dir=str(out4), prefix="sample")
         self._assert_outputs_identical(out1, out4)
+
+    def test_four_stage_pipeline_matches_python_byte_for_byte(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        native_bin = resolve_native_binary()
+        assert native_bin is not None
+
+        def run_chain(out_dir: Path, bin_value: str, workers: int) -> None:
+            out_dir.mkdir()
+            monkeypatch.setenv(NATIVE_BIN_ENV, bin_value)
+            BarcodeExtractor(
+                str(CUSTOM_SMALL_R1),
+                chemistry_name="carmack_custom_seq_1_0",
+                n_workers=workers,
+            ).extract_barcodes(output_dir=str(out_dir), prefix="sample")
+            UmiExtractor(
+                str(out_dir / "sample.r1_annotated.fastq.gz"),
+                chemistry_name="carmack_custom_seq_1_0",
+            ).extract_umis(output_dir=str(out_dir), prefix="sample")
+            TargetAssigner(
+                str(out_dir / "sample.r1_umi.fastq.gz"),
+                chemistry_name="carmack_custom_seq_1_0",
+                n_workers=workers,
+            ).assign_targets(output_dir=str(out_dir), prefix="sample")
+            ReadPreparer(
+                str(out_dir / "sample.r1_tgidx.fastq.gz"),
+                str(CUSTOM_SMALL_R2),
+                chemistry_name="carmack_custom_seq_1_0",
+                n_workers=workers,
+            ).prepare_reads(output_dir=str(out_dir), prefix="sample")
+
+        py_dir = tmp_path / "py_chain"
+        nat1_dir = tmp_path / "nat1_chain"
+        nat4_dir = tmp_path / "nat4_chain"
+        run_chain(py_dir, "", 2)
+        run_chain(nat1_dir, str(native_bin), 1)
+        run_chain(nat4_dir, str(native_bin), 4)
+        self._assert_outputs_identical(py_dir, nat1_dir)
+        self._assert_outputs_identical(py_dir, nat4_dir)
+
+    def test_four_stage_primd_matches_python_byte_for_byte(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        native_bin = resolve_native_binary()
+        assert native_bin is not None
+        primd_fq = tmp_path / "primd_R1.fastq.gz"
+        _build_primd_input(CUSTOM_SMALL_R1, primd_fq)
+
+        def run_chain(out_dir: Path, bin_value: str) -> None:
+            out_dir.mkdir()
+            monkeypatch.setenv(NATIVE_BIN_ENV, bin_value)
+            BarcodeExtractor(
+                str(primd_fq), chemistry_name="carmack_custom_seq_1_0_primd", n_workers=2
+            ).extract_barcodes(output_dir=str(out_dir), prefix="sample")
+            UmiExtractor(
+                str(out_dir / "sample.r1_annotated.fastq.gz"),
+                chemistry_name="carmack_custom_seq_1_0_primd",
+            ).extract_umis(output_dir=str(out_dir), prefix="sample")
+            TargetAssigner(
+                str(out_dir / "sample.r1_umi.fastq.gz"),
+                chemistry_name="carmack_custom_seq_1_0_primd",
+                n_workers=2,
+            ).assign_targets(output_dir=str(out_dir), prefix="sample")
+            ReadPreparer(
+                str(out_dir / "sample.r1_tgidx.fastq.gz"),
+                str(CUSTOM_SMALL_R2),
+                chemistry_name="carmack_custom_seq_1_0_primd",
+                n_workers=2,
+            ).prepare_reads(output_dir=str(out_dir), prefix="sample")
+
+        py_dir = tmp_path / "py_primd"
+        nat_dir = tmp_path / "nat_primd"
+        run_chain(py_dir, "")
+        run_chain(nat_dir, str(native_bin))
+        self._assert_outputs_identical(py_dir, nat_dir)

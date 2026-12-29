@@ -26,6 +26,7 @@ this chemistry -- shows up, as mass in the zero bin.
 """
 
 import logging
+import os
 from collections import Counter
 from itertools import chain
 from pathlib import Path
@@ -37,6 +38,7 @@ from carmack.io.fastq_file import FastqFile
 from carmack.io.gzip_file import GzipFile
 from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
+from carmack.umi.native_backend import resolve_native_binary, run_native_extract_umis
 from carmack.umi.umi_reporting import UmiExtractionStats
 from carmack.utils import get_prefix, homopolymer_run_length
 
@@ -151,53 +153,75 @@ class UmiExtractor:
         # Validate the first read's header against the chemistry before writing
         # anything, so a chemistry / FASTQ mismatch fails fast with a clear error
         # rather than producing a full output file cut from a wrong coordinate.
-        reads = self.fastq.open_read_iterator(as_string=True)
-        first_read = next(reads, None)
+        raw_reads = self.fastq.open_read_iterator(as_string=True)
+        first_read = next(raw_reads, None)
         if first_read is not None:
             self.validate_header(ReadAnnotation.parse(first_read[0]))
-            reads = chain([first_read], reads)
+            reads = chain([first_read], raw_reads)
+        else:
+            reads = iter(())
 
-        with GzipFile(str(umi_fastq_path)).open_write_stream() as umi_stream:
-            for name, seq, qual, *_ in reads:
-                total += 1
-                ann = ReadAnnotation.parse(name)
+        native_bin = resolve_native_binary()
+        if native_bin is not None and first_read is not None:
+            raw_reads.close()
+            log.info("Using native UMI extraction backend: %s", native_bin)
+            stats = run_native_extract_umis(
+                native_bin,
+                self.fastq.filename,
+                self.fastq.compressor,
+                umi_name=self.umi_name,
+                umi_pos_key=self.umi_pos_key,
+                umi_length=self.umi_length,
+                anchor_pos_key=self.anchor_pos_key,
+                umi_offset=self.umi_offset,
+                anchor_base=self.anchor_base,
+                out_umi_path=umi_fastq_path,
+                n_workers=min(4, os.cpu_count() or 1),
+            )
+            total = stats.total_reads
+            accepted = stats.accepted
+        else:
+            with GzipFile(str(umi_fastq_path)).open_write_stream() as umi_stream:
+                for name, seq, qual, *_ in reads:
+                    total += 1
+                    ann = ReadAnnotation.parse(name)
 
-                pos = ann.get(self.anchor_pos_key)
-                if pos is None:
-                    missing_left_anchor += 1
-                    continue
+                    pos = ann.get(self.anchor_pos_key)
+                    if pos is None:
+                        missing_left_anchor += 1
+                        continue
 
-                umi_start = parse_span(pos)[1] + self.umi_offset
-                umi_end = umi_start + self.umi_length
-                if umi_end > len(seq):
-                    # The read ends inside the UMI, so the fixed-length slice
-                    # does not exist. Taking a short one would emit a UMI whose
-                    # length silently disagrees with every other read's.
-                    truncated += 1
-                    continue
+                    umi_start = parse_span(pos)[1] + self.umi_offset
+                    umi_end = umi_start + self.umi_length
+                    if umi_end > len(seq):
+                        # The read ends inside the UMI, so the fixed-length slice
+                        # does not exist. Taking a short one would emit a UMI whose
+                        # length silently disagrees with every other read's.
+                        truncated += 1
+                        continue
 
-                ann.set(self.umi_name, seq[umi_start:umi_end])
-                # Always the full fixed width: a read that could only yield a
-                # short span was counted truncated above and never reaches here.
-                ann.set(self.umi_pos_key, format_span(umi_start, umi_end))
-                FastqFile.write_read(umi_stream, ann.render(), seq, qual)
+                    ann.set(self.umi_name, seq[umi_start:umi_end])
+                    # Always the full fixed width: a read that could only yield a
+                    # short span was counted truncated above and never reaches here.
+                    ann.set(self.umi_pos_key, format_span(umi_start, umi_end))
+                    FastqFile.write_read(umi_stream, ann.render(), seq, qual)
 
-                accepted += 1
-                if self.anchor_base is not None:
-                    # umi_end is also where the chemistry says the anchor run
-                    # begins, and it is the same coordinate target assignment
-                    # recomputes from the chemistry rather than reading back.
-                    run_counts[homopolymer_run_length(seq, umi_end, self.anchor_base)] += 1
+                    accepted += 1
+                    if self.anchor_base is not None:
+                        # umi_end is also where the chemistry says the anchor run
+                        # begins, and it is the same coordinate target assignment
+                        # recomputes from the chemistry rather than reading back.
+                        run_counts[homopolymer_run_length(seq, umi_end, self.anchor_base)] += 1
 
-        stats = UmiExtractionStats(
-            total_reads=total,
-            accepted=accepted,
-            missing_left_anchor=missing_left_anchor,
-            truncated=truncated,
-            umi_length=self.umi_length,
-            homopolymer_base=self.anchor_base,
-            homopolymer_run_counts=dict(run_counts),
-        )
+            stats = UmiExtractionStats(
+                total_reads=total,
+                accepted=accepted,
+                missing_left_anchor=missing_left_anchor,
+                truncated=truncated,
+                umi_length=self.umi_length,
+                homopolymer_base=self.anchor_base,
+                homopolymer_run_counts=dict(run_counts),
+            )
 
         with umi_stats_path.open("w") as report_file:
             report_file.write(stats.get_report())

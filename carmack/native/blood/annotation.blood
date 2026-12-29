@@ -1,0 +1,310 @@
+namespace carmack_blood.annotation
+
+pub struct ReadSpan {
+    hdr_s: u64
+    hdr_e: u64
+    seq_s: u64
+    seq_e: u64
+    qual_s: u64
+    qual_e: u64
+}
+
+pub struct ReadAnnotation {
+    read_id: Vec<u8>
+    passthrough: Vec<Vec<u8>>
+    tag_keys: Vec<Vec<u8>>
+    tag_vals: Vec<Vec<u8>>
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11u8 || b == 12u8
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn parse_read_id(header: [u8]) -> [u8] {
+    let hlen = header.len()
+    let pos: u64 = 0u64
+    while pos < hlen && is_ascii_ws(header[pos]) {
+        pos += 1u64
+    }
+    let start = pos
+    while pos < hlen && !is_ascii_ws(header[pos]) {
+        pos += 1u64
+    }
+    header[start..pos]
+}
+
+pub fn parse_annotation(header: [u8]) -> ReadAnnotation {
+    let read_id: Vec<u8> = []
+    let passthrough: Vec<Vec<u8>> = []
+    let tag_keys: Vec<Vec<u8>> = []
+    let tag_vals: Vec<Vec<u8>> = []
+
+    let hlen = header.len()
+    let pos: u64 = 0u64
+    let tok_idx: u64 = 0u64
+    while pos < hlen {
+        while pos < hlen && is_ascii_ws(header[pos]) {
+            pos += 1u64
+        }
+        if pos >= hlen { break }
+        let s = pos
+        while pos < hlen && !is_ascii_ws(header[pos]) {
+            pos += 1u64
+        }
+        let tok = header[s..pos]
+        if tok_idx == 0u64 {
+            read_id = tok.to_vec()
+        } else {
+            let eq = std.bytes.find_byte(tok, 0u64, tok.len(), '=')
+            if eq < tok.len() {
+                let k = tok[0..eq]
+                let v = tok[(eq + 1u64)..tok.len()]
+                let found = false
+                for i in 0..tag_keys.len() {
+                    if bytes_eq(tag_keys[i].view_of(), k) {
+                        tag_vals[i] = v.to_vec()
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    tag_keys.push(k.to_vec())
+                    tag_vals.push(v.to_vec())
+                }
+            } else {
+                passthrough.push(tok.to_vec())
+            }
+        }
+        tok_idx += 1u64
+    }
+
+    ReadAnnotation {
+        read_id: read_id,
+        passthrough: passthrough,
+        tag_keys: tag_keys,
+        tag_vals: tag_vals,
+    }
+}
+
+pub fn ann_get(ann: ReadAnnotation, key: [u8]) -> Option<[u8]> {
+    for i in 0..ann.tag_keys.len() {
+        if bytes_eq(ann.tag_keys[i].view_of(), key) {
+            return .Some(ann.tag_vals[i].view_of())
+        }
+    }
+    .None
+}
+
+pub fn ann_set(mut ann: ReadAnnotation, key: [u8], val: [u8]) {
+    for i in 0..ann.tag_keys.len() {
+        if bytes_eq(ann.tag_keys[i].view_of(), key) {
+            ann.tag_vals[i] = val.to_vec()
+            return
+        }
+    }
+    ann.tag_keys.push(key.to_vec())
+    ann.tag_vals.push(val.to_vec())
+}
+
+pub fn ann_render_into(ann: ReadAnnotation, mut out: std.bytes.Bytes) {
+    let wrote = false
+    if ann.read_id.len() > 0u64 {
+        out.push_bytes(ann.read_id.view_of())
+        wrote = true
+    }
+    for i in 0..ann.passthrough.len() {
+        let p = ann.passthrough[i].view_of()
+        if p.len() == 0u64 { continue }
+        if wrote { out.push_byte(' ') }
+        out.push_bytes(p)
+        wrote = true
+    }
+    for i in 0..ann.tag_keys.len() {
+        if wrote { out.push_byte(' ') }
+        out.push_bytes(ann.tag_keys[i].view_of())
+        out.push_byte('=')
+        out.push_bytes(ann.tag_vals[i].view_of())
+        wrote = true
+    }
+}
+
+pub struct Span {
+    start: u64
+    end: u64
+}
+
+pub fn parse_span(val: [u8]) -> Option<Span> {
+    let n = val.len()
+    let sep = std.bytes.find_byte(val, 0u64, n, ':')
+    if sep == 0u64 || sep >= n || sep + 1u64 >= n {
+        return .None
+    }
+    let start: u64 = 0u64
+    for i in 0..sep {
+        let b = val[i]
+        if b < '0' || b > '9' { return .None }
+        start = start * 10u64 + (b - '0').to_u64()
+    }
+    let end: u64 = 0u64
+    for i in (sep + 1u64)..n {
+        let b = val[i]
+        if b < '0' || b > '9' { return .None }
+        end = end * 10u64 + (b - '0').to_u64()
+    }
+    if end < start { return .None }
+    .Some(Span { start: start, end: end })
+}
+
+pub fn format_span_bytes(start: u64, end: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(24u64)
+    buf.push_u64(start)
+    buf.push_byte(':')
+    buf.push_u64(end)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn homopolymer_run_length(seq: [u8], pos: u64, base: u8) -> u64 {
+    let i = pos
+    let slen = seq.len()
+    while i < slen && seq[i] == base {
+        i += 1u64
+    }
+    i - pos
+}
+
+pub fn append_fastq_record(mut out: std.bytes.Bytes, header: [u8], seq: [u8], qual: [u8]) {
+    out.push_byte('@')
+    out.push_bytes(header)
+    out.push_byte('\n')
+    out.push_bytes(seq)
+    out.push_str("\n+\n")
+    out.push_bytes(qual)
+    out.push_byte('\n')
+}
+
+pub fn parse_complete_records(src: [u8], max_reads: u64, is_eof: bool, mut spans: Vec<ReadSpan>) -> u64 fails { std.Malformed } {
+    spans.clear()
+    let at: u64 = 0u64
+    let slen = src.len()
+    let count: u64 = 0u64
+    while count < max_reads && at < slen {
+        let rec_start = at
+        let l1_nl = std.bytes.find_byte(src, at, slen, '\n')
+        if l1_nl == slen {
+            if is_eof { fail std.Malformed { at: rec_start } }
+            return rec_start
+        }
+        let h_end = if l1_nl > at && src[l1_nl - 1u64] == '\r' { l1_nl - 1u64 } else { l1_nl }
+        at = l1_nl + 1u64
+
+        let s_start = at
+        let l2_nl = std.bytes.find_byte(src, at, slen, '\n')
+        if l2_nl == slen {
+            if is_eof { fail std.Malformed { at: rec_start } }
+            return rec_start
+        }
+        let s_end = if l2_nl > s_start && src[l2_nl - 1u64] == '\r' { l2_nl - 1u64 } else { l2_nl }
+        at = l2_nl + 1u64
+
+        let p_start = at
+        let l3_nl = std.bytes.find_byte(src, at, slen, '\n')
+        if l3_nl == slen {
+            if is_eof { fail std.Malformed { at: rec_start } }
+            return rec_start
+        }
+        at = l3_nl + 1u64
+
+        let q_start = at
+        let l4_nl = std.bytes.find_byte(src, at, slen, '\n')
+        let q_end: u64 = 0u64
+        if l4_nl == slen {
+            if !is_eof { return rec_start }
+            q_end = if slen > q_start && src[slen - 1u64] == '\r' { slen - 1u64 } else { slen }
+            at = slen
+        } else {
+            q_end = if l4_nl > q_start && src[l4_nl - 1u64] == '\r' { l4_nl - 1u64 } else { l4_nl }
+            at = l4_nl + 1u64
+        }
+
+        if h_end <= rec_start || src[rec_start] != '@' {
+            fail std.Malformed { at: rec_start }
+        }
+        if l3_nl <= p_start || src[p_start] != '+' {
+            fail std.Malformed { at: p_start }
+        }
+        spans.push(ReadSpan {
+            hdr_s: rec_start + 1u64,
+            hdr_e: h_end,
+            seq_s: s_start,
+            seq_e: s_end,
+            qual_s: q_start,
+            qual_e: q_end,
+        })
+        count += 1u64
+    }
+    at
+}
+
+pub fn inc_u64_map(mut m: Map<u64, u64>, k: u64) {
+    let prev = m.get(k) ?? 0u64
+    m.insert(k, prev + 1u64)
+}
+
+pub fn add_u64_map(mut dst: Map<u64, u64>, src: Map<u64, u64>) {
+    let ks = src.keys_view()
+    let vs = src.values_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        let prev = dst.get(k) ?? 0u64
+        dst.insert(k, prev + vs[i])
+    }
+}
+
+pub fn push_u64_map_json(mut out: std.bytes.Bytes, m: Map<u64, u64>) {
+    out.push_byte('{')
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    for i in 0..ks.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_u64(ks[i])
+        out.push_str("\":")
+        out.push_u64(vs[i])
+    }
+    out.push_byte('}')
+}
+
+pub fn push_json_bytes_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn close_all_fds(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    for fd in move fds {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}

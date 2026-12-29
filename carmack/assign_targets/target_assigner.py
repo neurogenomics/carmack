@@ -28,6 +28,10 @@ from itertools import chain
 from pathlib import Path
 
 from carmack.assign_targets.assign_reporting import AssignCounts, AssignStats
+from carmack.assign_targets.native_backend import (
+    resolve_native_binary,
+    run_native_assign_targets,
+)
 from carmack.assign_targets.tgidx_locator import locate_anchor_run, locate_tgidx_window
 from carmack.barcode.matchers.kmer_matcher import KmerMatcher
 from carmack.chemistry.annotation import format_span, parse_span, position_key
@@ -309,54 +313,78 @@ class TargetAssigner:
         # no truncated outputs behind to be mistaken for a completed run. The read
         # is pushed back onto the iterator rather than consumed, since validating
         # it is not the same as processing it.
-        reads = self.fastq.open_read_iterator(as_string=True)
-        first_read = next(reads, None)
+        raw_reads = self.fastq.open_read_iterator(as_string=True)
+        first_read = next(raw_reads, None)
         if first_read is not None:
             self.validate_header(ReadAnnotation.parse(first_read[0]))
-            reads = chain([first_read], reads)
+            reads = chain([first_read], raw_reads)
+        else:
+            reads = iter(())
 
-        # The gzip stream must be entered BEFORE the executor. Pool workers are
-        # forked on first submit and inherit the stream's pipe write end, so the
-        # compressor only sees EOF once the pool is gone. `with` unwinds in
-        # reverse, so the executor has to be innermost for its shutdown to run
-        # first -- otherwise the stream close waits on a compressor the workers
-        # keep alive, and the run hangs rather than fails.
-        with (
-            GzipFile(str(tgidx_fastq_path)).open_write_stream() as tgidx_stream,
-            ProcessPoolExecutor(
-                max_workers=self.n_workers,
-                initializer=init_assign_worker,
-                initargs=(self,),
-            ) as executor,
-        ):
-            # The driver submits its opening window as soon as it is called, and
-            # that first submit is when the pool forks its workers. Calling it
-            # before the progress bar starts its refresh thread keeps the fork
-            # single-threaded -- forking a multi-threaded process can leave an
-            # inherited lock held for ever in the child.
-            results = map_batches_in_order(
-                executor,
-                assign_read_batch,
-                iter_read_batches(reads, self.batch_size),
-                self.n_workers,
+        native_bin = resolve_native_binary()
+        if native_bin is not None and first_read is not None:
+            raw_reads.close()
+            log.info("Using native target assignment backend: %s", native_bin)
+            counts = run_native_assign_targets(
+                native_bin,
+                self.fastq.filename,
+                self.fastq.compressor,
+                chemistry=self.chemistry,
+                tgidx_name=self.tgidx_name,
+                tgidx_length=self.tgidx_length,
+                max_errors=self.max_errors,
+                anchor_base=self.anchor_base,
+                anchor_min_run=self.anchor_min_run,
+                anchor_pos_key=self.anchor_pos_key,
+                run_offset=self.run_offset,
+                kmer_size=self.matcher.k,
+                no_target=NO_TARGET,
+                out_tgidx_path=tgidx_fastq_path,
+                n_workers=self.n_workers,
             )
+        else:
+            # The gzip stream must be entered BEFORE the executor. Pool workers are
+            # forked on first submit and inherit the stream's pipe write end, so the
+            # compressor only sees EOF once the pool is gone. `with` unwinds in
+            # reverse, so the executor has to be innermost for its shutdown to run
+            # first -- otherwise the stream close waits on a compressor the workers
+            # keep alive, and the run hangs rather than fails.
+            with (
+                GzipFile(str(tgidx_fastq_path)).open_write_stream() as tgidx_stream,
+                ProcessPoolExecutor(
+                    max_workers=self.n_workers,
+                    initializer=init_assign_worker,
+                    initargs=(self,),
+                ) as executor,
+            ):
+                # The driver submits its opening window as soon as it is called, and
+                # that first submit is when the pool forks its workers. Calling it
+                # before the progress bar starts its refresh thread keeps the fork
+                # single-threaded -- forking a multi-threaded process can leave an
+                # inherited lock held for ever in the child.
+                results = map_batches_in_order(
+                    executor,
+                    assign_read_batch,
+                    iter_read_batches(reads, self.batch_size),
+                    self.n_workers,
+                )
 
-            with progress_bar(unit="reads") as pbar:
-                # No total: the read count is not known without a second
-                # decompress pass over the input, which costs more than it tells
-                # the operator.
-                task = pbar.add_task("Assigning target indices...", total=None)
+                with progress_bar(unit="reads") as pbar:
+                    # No total: the read count is not known without a second
+                    # decompress pass over the input, which costs more than it tells
+                    # the operator.
+                    task = pbar.add_task("Assigning target indices...", total=None)
 
-                for assigned, batch_counts in results:
-                    for header, seq, qual in assigned:
-                        # The single write every read reaches. Each arrives
-                        # exactly once because assign_read returns exactly one
-                        # header per read, and in input order because the driver
-                        # drains its batches in submission order rather than in
-                        # the order the workers happened to finish them.
-                        FastqFile.write_read(tgidx_stream, header, seq, qual)
-                    counts.add(batch_counts)
-                    pbar.update(task, advance=batch_counts.total)
+                    for assigned, batch_counts in results:
+                        for header, seq, qual in assigned:
+                            # The single write every read reaches. Each arrives
+                            # exactly once because assign_read returns exactly one
+                            # header per read, and in input order because the driver
+                            # drains its batches in submission order rather than in
+                            # the order the workers happened to finish them.
+                            FastqFile.write_read(tgidx_stream, header, seq, qual)
+                        counts.add(batch_counts)
+                        pbar.update(task, advance=batch_counts.total)
 
         stats = counts.to_stats(self.anchor_base)
 

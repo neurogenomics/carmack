@@ -26,6 +26,7 @@ out of step even though only one of them ever crosses into a worker.
 """
 
 import json
+import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
@@ -44,6 +45,10 @@ from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
 from carmack.parallel import map_batches_in_order
 from carmack.prepare_reads.insert_locator import insert_not_sequenced, insert_start
+from carmack.prepare_reads.native_backend import (
+    resolve_native_binary,
+    run_native_prepare_reads,
+)
 from carmack.prepare_reads.prepare_reporting import PrepareCounts, PrepareStats
 from carmack.prepare_reads.scrna_writer import ScrnaWriter
 from carmack.prepare_reads.sctip_writer import (
@@ -52,6 +57,8 @@ from carmack.prepare_reads.sctip_writer import (
     write_sctip_read,
 )
 from carmack.utils import get_prefix, progress_bar
+
+log = logging.getLogger(__name__)
 
 # Restated rather than imported: this stage's own saturation point has not been
 # independently measured, so these are mirrored from assign-targets's measured values as
@@ -385,92 +392,121 @@ class ReadPreparer:
         none_barcodes_path = output_path / f"{prefix}.none.barcodes.fastq.gz"
         none_barcodes_layout_path = output_path / f"{prefix}.none.barcodes.json"
 
-        with ExitStack() as stack:
-            none_r1_stream = stack.enter_context(GzipFile(str(none_r1_path)).open_write_stream())
-            none_r2_stream = stack.enter_context(GzipFile(str(none_r2_path)).open_write_stream())
-            none_barcodes_stream = stack.enter_context(
-                GzipFile(str(none_barcodes_path)).open_write_stream()
+        native_bin = resolve_native_binary()
+        if native_bin is not None and first_pair is not None:
+            close_r1 = getattr(r1_reads, "close", None)
+            if callable(close_r1):
+                close_r1()
+            close_r2 = getattr(r2_reads, "close", None)
+            if callable(close_r2):
+                close_r2()
+            log.info("Using native prepare-reads backend: %s", native_bin)
+            counts = run_native_prepare_reads(
+                native_bin,
+                self.r1_fastq.filename,
+                self.r1_fastq.compressor,
+                self.r2_fastq.filename,
+                self.r2_fastq.compressor,
+                chemistry=self.chemistry,
+                tgidx_key=self.tgidx_key,
+                tgidx_right_anchor=self.tgidx_right_anchor,
+                umi_right_anchor=self.scrna_writer.umi_right_anchor,
+                no_target=NO_TARGET,
+                output_dir=output_path,
+                prefix=prefix,
+                n_workers=self.n_workers,
             )
-
-            # One (R1, R2) writer pair per whitelisted target, opened here -- before the
-            # executor below -- one whitelist entry at a time, so every bucket a
-            # matched read could ever be dispatched to is already open by the time the
-            # first batch is submitted. Empty for a chemistry with no target index
-            # support, since `tgidx_whitelist()` itself resolves to `()` for one.
-            bucket_writers: dict[str, SctipBucketWriters] = {}
-            for tgidx_value in self.chemistry.tgidx_whitelist():
-                bucket_r1_stream = stack.enter_context(
-                    GzipFile(
-                        str(output_path / f"{prefix}.{tgidx_value}.r1.fastq.gz")
-                    ).open_write_stream()
+        else:
+            with ExitStack() as stack:
+                none_r1_stream = stack.enter_context(
+                    GzipFile(str(none_r1_path)).open_write_stream()
                 )
-                bucket_r2_stream = stack.enter_context(
-                    GzipFile(
-                        str(output_path / f"{prefix}.{tgidx_value}.r2.fastq.gz")
-                    ).open_write_stream()
+                none_r2_stream = stack.enter_context(
+                    GzipFile(str(none_r2_path)).open_write_stream()
                 )
-                bucket_writers[tgidx_value] = SctipBucketWriters(
-                    r1=bucket_r1_stream, r2=bucket_r2_stream
+                none_barcodes_stream = stack.enter_context(
+                    GzipFile(str(none_barcodes_path)).open_write_stream()
                 )
 
-            # Entered LAST, after every writer above: see the writer-before-executor
-            # ordering explained above the `with` block.
-            executor = stack.enter_context(
-                ProcessPoolExecutor(
-                    max_workers=self.n_workers,
-                    initializer=init_prepare_worker,
-                    initargs=(self,),
+                # One (R1, R2) writer pair per whitelisted target, opened here -- before the
+                # executor below -- one whitelist entry at a time, so every bucket a
+                # matched read could ever be dispatched to is already open by the time the
+                # first batch is submitted. Empty for a chemistry with no target index
+                # support, since `tgidx_whitelist()` itself resolves to `()` for one.
+                bucket_writers: dict[str, SctipBucketWriters] = {}
+                for tgidx_value in self.chemistry.tgidx_whitelist():
+                    bucket_r1_stream = stack.enter_context(
+                        GzipFile(
+                            str(output_path / f"{prefix}.{tgidx_value}.r1.fastq.gz")
+                        ).open_write_stream()
+                    )
+                    bucket_r2_stream = stack.enter_context(
+                        GzipFile(
+                            str(output_path / f"{prefix}.{tgidx_value}.r2.fastq.gz")
+                        ).open_write_stream()
+                    )
+                    bucket_writers[tgidx_value] = SctipBucketWriters(
+                        r1=bucket_r1_stream, r2=bucket_r2_stream
+                    )
+
+                # Entered LAST, after every writer above: see the writer-before-executor
+                # ordering explained above the `with` block.
+                executor = stack.enter_context(
+                    ProcessPoolExecutor(
+                        max_workers=self.n_workers,
+                        initializer=init_prepare_worker,
+                        initargs=(self,),
+                    )
                 )
-            )
 
-            r2_sidecar: deque = deque()
-            results = map_batches_in_order(
-                executor,
-                prepare_read_batch,
-                r1_batches_with_r2_sidecar(pairs, self.batch_size, r2_sidecar),
-                self.n_workers,
-            )
+                r2_sidecar: deque = deque()
+                results = map_batches_in_order(
+                    executor,
+                    prepare_read_batch,
+                    r1_batches_with_r2_sidecar(pairs, self.batch_size, r2_sidecar),
+                    self.n_workers,
+                )
 
-            counts = PrepareCounts()
-            with progress_bar(unit="reads") as pbar:
-                # No total: the read count is not known without a second decompress
-                # pass over the input, which costs more than it tells the operator.
-                task = pbar.add_task("Preparing reads...", total=None)
+                counts = PrepareCounts()
+                with progress_bar(unit="reads") as pbar:
+                    # No total: the read count is not known without a second decompress
+                    # pass over the input, which costs more than it tells the operator.
+                    task = pbar.add_task("Preparing reads...", total=None)
 
-                for outcomes, batch_counts in results:
-                    r2_batch = r2_sidecar.popleft()
-                    for outcome, r2_read in zip(outcomes, r2_batch, strict=True):
-                        if outcome is None:
-                            # Dropped reads keep their slot so this batch's outcomes stay
-                            # index-for-index with the R2 half held in the sidecar.
-                            continue
-                        if isinstance(outcome, UnmatchedOutcome):
-                            r2_name, r2_seq, r2_qual = r2_read
-                            self.scrna_writer.write_read(
-                                outcome.ann,
-                                outcome.r1_seq,
-                                outcome.r1_qual,
-                                outcome.cut,
-                                r2_name,
-                                r2_seq,
-                                r2_qual,
-                                none_r1_stream,
-                                none_r2_stream,
-                                none_barcodes_stream,
-                            )
-                        else:
-                            _, r2_seq, r2_qual = r2_read
-                            write_sctip_read(
-                                bucket_writers,
-                                outcome.tgidx,
-                                outcome.header,
-                                outcome.r1_seq,
-                                outcome.r1_qual,
-                                r2_seq,
-                                r2_qual,
-                            )
-                    counts.add(batch_counts)
-                    pbar.update(task, advance=batch_counts.total)
+                    for outcomes, batch_counts in results:
+                        r2_batch = r2_sidecar.popleft()
+                        for outcome, r2_read in zip(outcomes, r2_batch, strict=True):
+                            if outcome is None:
+                                # Dropped reads keep their slot so this batch's outcomes stay
+                                # index-for-index with the R2 half held in the sidecar.
+                                continue
+                            if isinstance(outcome, UnmatchedOutcome):
+                                r2_name, r2_seq, r2_qual = r2_read
+                                self.scrna_writer.write_read(
+                                    outcome.ann,
+                                    outcome.r1_seq,
+                                    outcome.r1_qual,
+                                    outcome.cut,
+                                    r2_name,
+                                    r2_seq,
+                                    r2_qual,
+                                    none_r1_stream,
+                                    none_r2_stream,
+                                    none_barcodes_stream,
+                                )
+                            else:
+                                _, r2_seq, r2_qual = r2_read
+                                write_sctip_read(
+                                    bucket_writers,
+                                    outcome.tgidx,
+                                    outcome.header,
+                                    outcome.r1_seq,
+                                    outcome.r1_qual,
+                                    r2_seq,
+                                    r2_qual,
+                                )
+                        counts.add(batch_counts)
+                        pbar.update(task, advance=batch_counts.total)
 
         stats = counts.to_stats()
 

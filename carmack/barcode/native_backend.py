@@ -15,33 +15,23 @@ from carmack.barcode.extraction_reporting import ExtractionStats, OverallStats, 
 from carmack.chemistry.chemistry_base import ChemistryBase
 from carmack.chemistry.read_component import ReadComponentType
 from carmack.io.gzip_file import resolve_gzip_write_command
+from carmack.native_runtime import (
+    DEFAULT_PACKAGED_BIN,
+    NATIVE_BIN_ENV,
+)
+from carmack.native_runtime import cleanup_children as _cleanup_children
+from carmack.native_runtime import resolve_native_binary
+from carmack.native_runtime import spawn_fifo_compressor as _spawn_fifo_compressor
 
 log = logging.getLogger(__name__)
 
-NATIVE_BIN_ENV = "CARMACK_NATIVE_BIN"
-DEFAULT_PACKAGED_BIN = Path(__file__).resolve().parent.parent / "native" / "carmack-blood"
-
-
-def resolve_native_binary() -> Path | None:
-    """Return the executable path for the optional native extractor, or None if unavailable.
-
-    Checks ``CARMACK_NATIVE_BIN`` first, then a packaged binary placed alongside
-    ``carmack/native/``. Returns ``None`` when neither exists or is executable so
-    callers fall back transparently to pure Python.
-    """
-    env_value = os.environ.get(NATIVE_BIN_ENV)
-    if env_value is not None:
-        if env_value == "" or env_value == "0":
-            return None
-        candidate = Path(env_value)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-        log.warning("Ignoring %s=%s (not an executable file).", NATIVE_BIN_ENV, env_value)
-        return None
-
-    if DEFAULT_PACKAGED_BIN.is_file() and os.access(DEFAULT_PACKAGED_BIN, os.X_OK):
-        return DEFAULT_PACKAGED_BIN
-    return None
+__all__ = [
+    "DEFAULT_PACKAGED_BIN",
+    "NATIVE_BIN_ENV",
+    "export_chemistry_spec",
+    "resolve_native_binary",
+    "run_native_extract_barcodes",
+]
 
 
 def export_chemistry_spec(chemistry: ChemistryBase, kmer_size: int) -> dict[str, object]:
@@ -115,40 +105,6 @@ def export_chemistry_spec(chemistry: ChemistryBase, kmer_size: int) -> dict[str,
         "barcodes": barcodes,
         "tgidx": tgidx_spec,
     }
-
-
-def _spawn_fifo_compressor(
-    fifo_path: Path, output_path: Path, write_cmd: tuple[str, ...]
-) -> tuple[subprocess.Popen[bytes], object]:
-    """Start a compressor child reading from ``fifo_path`` and writing to ``output_path``."""
-    out_file = open(output_path, "wb")
-    try:
-        proc = subprocess.Popen(
-            ["/bin/sh", "-c", 'exec "$@" < "$0"', str(fifo_path), *write_cmd],
-            stdout=out_file,
-            stderr=subprocess.PIPE,
-        )
-    except Exception:
-        out_file.close()
-        raise
-    return proc, out_file
-
-
-def _cleanup_children(
-    children: list[tuple[subprocess.Popen[bytes], object]], force_kill: bool
-) -> None:
-    """Stop compressor children and close their output file handles."""
-    for proc, _handle in children:
-        if force_kill and proc.poll() is None:
-            proc.terminate()
-    for proc, handle in children:
-        try:
-            proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-        finally:
-            handle.close()
 
 
 def _parse_summary_payload(

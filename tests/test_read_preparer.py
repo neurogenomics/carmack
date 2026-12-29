@@ -1960,6 +1960,7 @@ def prepare_pool_harness(monkeypatch: pytest.MonkeyPatch) -> PreparePoolHarness:
         The harness every stand-in records into.
     """
     harness = PreparePoolHarness()
+    monkeypatch.setenv("CARMACK_NATIVE_BIN", "")
     monkeypatch.setattr(read_preparer, "WORKER_PREPARER", None)
     monkeypatch.setattr(read_preparer, "ProcessPoolExecutor", harness.executor_factory)
     monkeypatch.setattr(read_preparer, "GzipFile", harness.gzip_file_factory)

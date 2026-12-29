@@ -63,3 +63,35 @@ test "sw_local_align_fast matches sw_local_align" {
     let r2 = carmack_blood.matchers.sw_local_align_fast(s1, s2, 12i64)
     assert r1.ok == r2.ok && r1.score_x2 == r2.score_x2 && r1.span_start == r2.span_start
 }
+
+test "annotation parse set overwrite order and render" {
+    let ann = carmack_blood.annotation.parse_annotation(b"READ1 RG:Z:L1 CUSTOM=a=b BC1=OLD")
+    assert carmack_blood.annotation.bytes_eq(ann.read_id.view_of(), b"READ1")
+    assert carmack_blood.annotation.bytes_eq(carmack_blood.annotation.parse_read_id(b"  READ1 foo=bar"), b"READ1")
+    match carmack_blood.annotation.ann_get(ann, b"CUSTOM") {
+        .Some(v) => { assert carmack_blood.annotation.bytes_eq(v, b"a=b") }
+        .None => { assert false }
+    }
+    carmack_blood.annotation.ann_set(mut ann, b"BC1", b"NEW")
+    carmack_blood.annotation.ann_set(mut ann, b"UMI", b"ACGT")
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    carmack_blood.annotation.ann_render_into(ann, mut out)
+    assert carmack_blood.annotation.bytes_eq(out.view_of(), b"READ1 RG:Z:L1 CUSTOM=a=b BC1=NEW UMI=ACGT")
+}
+
+test "parse_span and homopolymer_run_length" {
+    match carmack_blood.annotation.parse_span(b"12:34") {
+        .Some(sp) => { assert sp.start == 12u64 && sp.end == 34u64 }
+        .None => { assert false }
+    }
+    assert carmack_blood.annotation.parse_span(b"-1:2").is_none()
+    assert carmack_blood.annotation.parse_span(b"10:5").is_none()
+    assert carmack_blood.annotation.parse_span(b"12:").is_none()
+    assert carmack_blood.annotation.parse_span(b"12").is_none()
+    assert carmack_blood.annotation.parse_span(b"12:3a").is_none()
+    let f = carmack_blood.annotation.format_span_bytes(5u64, 15u64)
+    assert carmack_blood.annotation.bytes_eq(f.view_of(), b"5:15")
+    assert carmack_blood.annotation.homopolymer_run_length(b"ACGGGGTA", 2u64, 'G') == 4u64
+    assert carmack_blood.annotation.homopolymer_run_length(b"ACGGGGTA", 0u64, 'G') == 0u64
+    assert carmack_blood.annotation.homopolymer_run_length(b"ACGGGGTA", 20u64, 'G') == 0u64
+}

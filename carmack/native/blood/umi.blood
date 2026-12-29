@@ -1,0 +1,265 @@
+namespace carmack_blood.umi
+
+pub struct UmiSpec {
+    umi_name: Vec<u8>
+    umi_pos_key: Vec<u8>
+    umi_length: u64
+    anchor_pos_key: Vec<u8>
+    umi_offset: i64
+    has_anchor_base: bool
+    anchor_base: u8
+}
+
+pub struct UmiConfig {
+    spec_path: str
+    input_path: str
+    out_umi_path: str
+    summary_path: str
+    fifo: bool
+    threads: u64
+    chunk_reads: u64
+}
+
+priv struct UmiChunkOut {
+    out_bytes: Vec<u8>
+    total: u64
+    accepted: u64
+    missing_left_anchor: u64
+    truncated: u64
+    run_counts: Map<u64, u64>
+    bad_span: bool
+}
+
+pub fn load_umi_spec(raw: [u8]) -> UmiSpec fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let umi_name = std.bytes.of_str(root.field("umi_name")?.as_str()?)
+    let umi_pos_key = std.bytes.of_str(root.field("umi_pos_key")?.as_str()?)
+    let umi_length = root.field("umi_length")?.as_u64()?
+    let anchor_pos_key = std.bytes.of_str(root.field("anchor_pos_key")?.as_str()?)
+    let umi_offset = root.field("umi_offset")?.as_i64()?
+    let has_anchor_base = root.bool_or("has_anchor_base", false)?
+    let anchor_s = root.str_or("anchor_base", "")?
+    let anchor_bytes = std.bytes.of_str(anchor_s)
+    let anchor_base: u8 = if anchor_bytes.len() > 0u64 { anchor_bytes[0] } else { 0u8 }
+    UmiSpec {
+        umi_name: umi_name,
+        umi_pos_key: umi_pos_key,
+        umi_length: umi_length,
+        anchor_pos_key: anchor_pos_key,
+        umi_offset: umi_offset,
+        has_anchor_base: has_anchor_base && anchor_bytes.len() > 0u64,
+        anchor_base: anchor_base,
+    }
+}
+
+priv fn process_umi_subchunk(
+    spec: UmiSpec,
+    src: [u8],
+    spans: [carmack_blood.annotation.ReadSpan],
+    lo: u64,
+    hi: u64,
+) -> UmiChunkOut {
+    let n = hi - lo
+    let out = std.bytes.Bytes.with_capacity(n * 380u64 + 64u64)
+    let hdr_buf = std.bytes.Bytes.with_capacity(256u64)
+    let total: u64 = 0u64
+    let accepted: u64 = 0u64
+    let missing_left_anchor: u64 = 0u64
+    let truncated: u64 = 0u64
+    let run_counts: Map<u64, u64> = Map.new()
+    let bad_span = false
+
+    for i in lo..hi {
+        total += 1u64
+        let sp = spans[i]
+        let header = src[sp.hdr_s..sp.hdr_e]
+        let seq = src[sp.seq_s..sp.seq_e]
+        let qual = src[sp.qual_s..sp.qual_e]
+
+        let ann = carmack_blood.annotation.parse_annotation(header)
+        match carmack_blood.annotation.ann_get(ann, spec.anchor_pos_key.view_of()) {
+            .None => {
+                missing_left_anchor += 1u64
+            }
+            .Some(pos_val) => {
+                match carmack_blood.annotation.parse_span(pos_val) {
+                    .None => {
+                        bad_span = true
+                        break
+                    }
+                    .Some(anchor_sp) => {
+                        let us_i = anchor_sp.end.to_i64() + spec.umi_offset
+                        let ue_i = us_i + spec.umi_length.to_i64()
+                        if us_i < 0i64 || ue_i > seq.len().to_i64() {
+                            truncated += 1u64
+                        } else {
+                            let us = us_i.to_u64()
+                            let ue = ue_i.to_u64()
+                            carmack_blood.annotation.ann_set(mut ann, spec.umi_name.view_of(), seq[us..ue])
+                            let sp_bytes = carmack_blood.annotation.format_span_bytes(us, ue)
+                            carmack_blood.annotation.ann_set(mut ann, spec.umi_pos_key.view_of(), sp_bytes.view_of())
+                            hdr_buf.clear()
+                            carmack_blood.annotation.ann_render_into(ann, mut hdr_buf)
+                            carmack_blood.annotation.append_fastq_record(mut out, hdr_buf.view_of(), seq, qual)
+                            accepted += 1u64
+                            if spec.has_anchor_base {
+                                let rlen = carmack_blood.annotation.homopolymer_run_length(seq, ue, spec.anchor_base)
+                                carmack_blood.annotation.inc_u64_map(mut run_counts, rlen)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    UmiChunkOut {
+        out_bytes: std.bytes.Bytes.into_vec(move out),
+        total: total,
+        accepted: accepted,
+        missing_left_anchor: missing_left_anchor,
+        truncated: truncated,
+        run_counts: run_counts,
+        bad_span: bad_span,
+    }
+}
+
+priv fn build_umi_summary_json(
+    total: u64,
+    accepted: u64,
+    missing_left_anchor: u64,
+    truncated: u64,
+    run_counts: Map<u64, u64>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"total_reads\":")
+    out.push_u64(total)
+    out.push_str(",\"accepted\":")
+    out.push_u64(accepted)
+    out.push_str(",\"missing_left_anchor\":")
+    out.push_u64(missing_left_anchor)
+    out.push_str(",\"truncated\":")
+    out.push_u64(truncated)
+    out.push_str(",\"homopolymer_run_counts\":")
+    carmack_blood.annotation.push_u64_map_json(mut out, run_counts)
+    out.push_str("}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn run_one_umi_chunk(
+    spec: UmiSpec,
+    cfg: UmiConfig,
+    is_eof: bool,
+    mut in_buf: std.bytes.Bytes,
+    mut spans: Vec<carmack_blood.annotation.ReadSpan>,
+    fd_out: std.os.Fd,
+    mut total: u64,
+    mut accepted: u64,
+    mut missing_left_anchor: u64,
+    mut truncated: u64,
+    mut run_counts: Map<u64, u64>,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let consumed = carmack_blood.annotation.parse_complete_records(in_buf.view_of(), cfg.chunk_reads, is_eof, mut spans)?
+    if spans.len() == 0u64 {
+        return false
+    }
+    let n_reads = spans.len()
+    let threads = if cfg.threads == 0u64 { 1u64 } else { cfg.threads }
+    if threads <= 1u64 || n_reads < 256u64 {
+        let co = process_umi_subchunk(spec, in_buf.view_of(), spans.view_of(), 0u64, n_reads)
+        if co.bad_span { fail std.Malformed { at: 0u64 } }
+        if co.out_bytes.len() > 0u64 { std.sys.Fs.write_all(fd_out, co.out_bytes.view_of())? }
+        total += co.total
+        accepted += co.accepted
+        missing_left_anchor += co.missing_left_anchor
+        truncated += co.truncated
+        carmack_blood.annotation.add_u64_map(mut run_counts, co.run_counts)
+    } else {
+        let sub_size = (n_reads + threads * 2u64 - 1u64) / (threads * 2u64)
+        if sub_size < 128u64 { sub_size = 128u64 }
+        let n_subs = (n_reads + sub_size - 1u64) / sub_size
+        let spec_ref = spec
+        let src_ref = in_buf.view_of()
+        let spans_view = spans.view_of()
+        let results = std.tasks.for_n_bounded(n_subs, threads) { si =>
+            let lo = si * sub_size
+            let hi = lo + sub_size
+            if hi > n_reads { hi = n_reads }
+            process_umi_subchunk(spec_ref, src_ref, spans_view, lo, hi)
+        }
+        for ri in 0..results.len() {
+            let co = results[ri]
+            if co.bad_span { fail std.Malformed { at: 0u64 } }
+            if co.out_bytes.len() > 0u64 { std.sys.Fs.write_all(fd_out, co.out_bytes.view_of())? }
+            total += co.total
+            accepted += co.accepted
+            missing_left_anchor += co.missing_left_anchor
+            truncated += co.truncated
+            carmack_blood.annotation.add_u64_map(mut run_counts, co.run_counts)
+        }
+    }
+    in_buf.consume(consumed)
+    true
+}
+
+pub fn run_extract_umis(cfg: UmiConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let spec_bytes = std.sys.Fs.read_regular_bounded(cfg.spec_path, 16777216u64)?
+    let spec = load_umi_spec(spec_bytes.view_of())?
+
+    let out_how = if cfg.fifo { std.sys.OpenHow.WriteOnly } else { std.sys.OpenHow.ReadWriteCreateTrunc }
+    let fd_out = std.sys.Fs.open(cfg.out_umi_path, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_out)
+
+    let in_buf = std.bytes.Bytes.with_capacity(8388608u64)
+    let spans: Vec<carmack_blood.annotation.ReadSpan> = Vec.with_capacity(cfg.chunk_reads)
+    let total: u64 = 0u64
+    let accepted: u64 = 0u64
+    let missing_left_anchor: u64 = 0u64
+    let truncated: u64 = 0u64
+    let run_counts: Map<u64, u64> = Map.new()
+    let is_eof = false
+    let min_buf_bytes = cfg.chunk_reads * 256u64
+    if min_buf_bytes < 524288u64 { min_buf_bytes = 524288u64 }
+
+    if cfg.input_path == "-" {
+        while true {
+            while !is_eof && in_buf.len() < min_buf_bytes {
+                let n_read = std.sys.Stdio.read_in(mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+            if in_buf.len() == 0u64 { break }
+            let progressed = run_one_umi_chunk(
+                spec, cfg, is_eof, mut in_buf, mut spans, fd_out,
+                mut total, mut accepted, mut missing_left_anchor, mut truncated, mut run_counts,
+            )?
+            if !progressed {
+                if is_eof { break }
+                let n_read = std.sys.Stdio.read_in(mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+        }
+    } else {
+        let fd_in = std.sys.Fs.open(cfg.input_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd_in)
+        while true {
+            while !is_eof && in_buf.len() < min_buf_bytes {
+                let n_read = std.sys.Fs.read_some(fd_in, mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+            if in_buf.len() == 0u64 { break }
+            let progressed = run_one_umi_chunk(
+                spec, cfg, is_eof, mut in_buf, mut spans, fd_out,
+                mut total, mut accepted, mut missing_left_anchor, mut truncated, mut run_counts,
+            )?
+            if !progressed {
+                if is_eof { break }
+                let n_read = std.sys.Fs.read_some(fd_in, mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+        }
+    }
+
+    let summary_json = build_umi_summary_json(total, accepted, missing_left_anchor, truncated, run_counts)
+    std.sys.Fs.write_atomic(cfg.summary_path, summary_json.view_of())?
+    0u8
+}

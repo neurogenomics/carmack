@@ -1,0 +1,424 @@
+namespace carmack_blood.assign_targets
+
+pub struct AssignSpec {
+    tgidx_name: Vec<u8>
+    tgidx_pos_key: Vec<u8>
+    no_target: Vec<u8>
+    tgidx_length: u64
+    max_errors: u64
+    anchor_base: u8
+    anchor_min_run: u64
+    anchor_pos_key: Vec<u8>
+    run_offset: i64
+    max_leading_anchor: u64
+    k: u64
+    whitelist: Vec<Vec<u8>>
+    up_spacer: carmack_blood.spec.SpacerSpec
+    dn_spacer: carmack_blood.spec.SpacerSpec
+}
+
+pub struct AssignConfig {
+    spec_path: str
+    input_path: str
+    out_tgidx_path: str
+    summary_path: str
+    fifo: bool
+    threads: u64
+    chunk_reads: u64
+}
+
+priv struct AssignChunkOut {
+    out_bytes: Vec<u8>
+    total: u64
+    matched: u64
+    no_left_anchor_pos: u64
+    short_window: u64
+    no_match: u64
+    target_counts: Vec<u64>
+    ed_counts: Map<u64, u64>
+    run_counts: Map<u64, u64>
+    bad_span: bool
+}
+
+priv fn load_spacer(cur: std.json.Cursor, field_name: str) -> carmack_blood.spec.SpacerSpec fails { std.json.Bad } {
+    let sc = cur.field(field_name) catch {
+        std.json.Bad { .. } => {
+            return carmack_blood.spec.SpacerSpec { name: "", sequence: [], active: false }
+        }
+    }
+    let active = sc.bool_or("active", false)?
+    if active {
+        let seq_s = sc.str_or("sequence", "")?
+        let name_s = sc.str_or("name", "")?
+        return carmack_blood.spec.SpacerSpec {
+            name: name_s,
+            sequence: std.bytes.of_str(seq_s),
+            active: true,
+        }
+    }
+    carmack_blood.spec.SpacerSpec { name: "", sequence: [], active: false }
+}
+
+pub fn load_assign_spec(raw: [u8]) -> AssignSpec fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let tgidx_name = std.bytes.of_str(root.field("tgidx_name")?.as_str()?)
+    let tgidx_pos_key = std.bytes.of_str(root.field("tgidx_pos_key")?.as_str()?)
+    let no_target = std.bytes.of_str(root.str_or("no_target", "NONE")?)
+    let tgidx_length = root.field("tgidx_length")?.as_u64()?
+    let max_errors = root.field("max_errors")?.as_u64()?
+    let ab_s = root.field("anchor_base")?.as_str()?
+    let ab_b = std.bytes.of_str(ab_s)
+    let anchor_base: u8 = if ab_b.len() > 0u64 { ab_b[0] } else { 0u8 }
+    let anchor_min_run = root.field("anchor_min_run")?.as_u64()?
+    let anchor_pos_key = std.bytes.of_str(root.field("anchor_pos_key")?.as_str()?)
+    let run_offset = root.field("run_offset")?.as_i64()?
+    let max_leading_anchor = root.u64_or("max_leading_anchor", 2u64)?
+    let k = root.u64_or("k", 4u64)?
+
+    let wl: Vec<Vec<u8>> = []
+    let wl_cur = root.field("whitelist")?
+    let m_wl = wl_cur
+    while m_wl.next_elem()? is .Some(we) {
+        wl.push(std.bytes.of_str(we.as_str()?))
+    }
+    // Sort whitelist for deterministic tie handling matching Python sorted(whitelist_set)
+    wl.sort()
+
+    let up_spacer = load_spacer(root, "up_spacer")?
+    let dn_spacer = load_spacer(root, "dn_spacer")?
+
+    AssignSpec {
+        tgidx_name: tgidx_name,
+        tgidx_pos_key: tgidx_pos_key,
+        no_target: no_target,
+        tgidx_length: tgidx_length,
+        max_errors: max_errors,
+        anchor_base: anchor_base,
+        anchor_min_run: anchor_min_run,
+        anchor_pos_key: anchor_pos_key,
+        run_offset: run_offset,
+        max_leading_anchor: max_leading_anchor,
+        k: k,
+        whitelist: wl,
+        up_spacer: up_spacer,
+        dn_spacer: dn_spacer,
+    }
+}
+
+priv fn process_assign_subchunk(
+    spec: AssignSpec,
+    matcher: carmack_blood.matchers.KmerMatcher,
+    src: [u8],
+    spans: [carmack_blood.annotation.ReadSpan],
+    lo: u64,
+    hi: u64,
+) -> AssignChunkOut {
+    let n = hi - lo
+    let n_wl = spec.whitelist.len()
+    let out = std.bytes.Bytes.with_capacity(n * 420u64 + 64u64)
+    let hdr_buf = std.bytes.Bytes.with_capacity(256u64)
+    let sc = carmack_blood.matchers.new_matcher_scratch()
+    let atts: Vec<carmack_blood.matchers.MatchAttempt> = []
+
+    let target_counts: Vec<u64> = Vec.with_capacity(n_wl)
+    for _ in 0..n_wl {
+        target_counts.push(0u64)
+    }
+    let ed_counts: Map<u64, u64> = Map.new()
+    let run_counts: Map<u64, u64> = Map.new()
+    let total: u64 = 0u64
+    let matched: u64 = 0u64
+    let no_left_anchor_pos: u64 = 0u64
+    let short_window: u64 = 0u64
+    let no_match: u64 = 0u64
+    let bad_span = false
+
+    let min_len_minus_err: u64 = if spec.tgidx_length >= spec.max_errors {
+        spec.tgidx_length - spec.max_errors
+    } else {
+        0u64
+    }
+    let floor_k: u64 = if spec.k >= min_len_minus_err { spec.k } else { min_len_minus_err }
+
+    for i in lo..hi {
+        total += 1u64
+        let sp = spans[i]
+        let header = src[sp.hdr_s..sp.hdr_e]
+        let seq = src[sp.seq_s..sp.seq_e]
+        let qual = src[sp.qual_s..sp.qual_e]
+
+        let ann = carmack_blood.annotation.parse_annotation(header)
+        let did_match = false
+        let m_idx: u64 = 0u64
+        let m_start: u64 = 0u64
+        let m_end: u64 = 0u64
+
+        match carmack_blood.annotation.ann_get(ann, spec.anchor_pos_key.view_of()) {
+            .None => {
+                no_left_anchor_pos += 1u64
+            }
+            .Some(pos_val) => {
+                match carmack_blood.annotation.parse_span(pos_val) {
+                    .None => {
+                        bad_span = true
+                        break
+                    }
+                    .Some(anchor_sp) => {
+                        let exp_i = anchor_sp.end.to_i64() + spec.run_offset
+                        let exp_start: u64 = if exp_i > 0i64 { exp_i.to_u64() } else { 0u64 }
+                        // Match Python target_assigner.py verbatim: NEVER gate on run.length < anchor_min_run.
+                        let run = carmack_blood.tgidx.locate_anchor_run(
+                            seq, exp_start, spec.anchor_base, spec.anchor_min_run
+                        )
+                        carmack_blood.annotation.inc_u64_map(mut run_counts, run.end - run.start)
+
+                        let slen = seq.len()
+                        let left_i = run.end.to_i64() - spec.max_leading_anchor.to_i64() - spec.max_errors.to_i64()
+                        let win_lo: u64 = if left_i > 0i64 { left_i.to_u64() } else { 0u64 }
+                        if win_lo > slen { win_lo = slen }
+                        let win_hi: u64 = run.end + spec.tgidx_length + spec.max_errors
+                        if win_hi > slen { win_hi = slen }
+
+                        if win_lo >= win_hi || (win_hi - win_lo) < floor_k {
+                            short_window += 1u64
+                        } else {
+                            let win = seq[win_lo..win_hi]
+                            carmack_blood.matchers.match_kmer_into(matcher, win, 0u64, mut sc, mut atts)
+                            if atts.len() == 1u64 && atts[0].matched && atts[0].has_idx {
+                                let a = atts[0]
+                                did_match = true
+                                m_idx = a.bc_idx.to_u64()
+                                m_start = win_lo + a.start
+                                m_end = win_lo + a.end
+                                carmack_blood.annotation.inc_u64_map(mut ed_counts, a.edit_dist)
+                            } else {
+                                no_match += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if did_match {
+            matched += 1u64
+            target_counts[m_idx] += 1u64
+            carmack_blood.annotation.ann_set(mut ann, spec.tgidx_name.view_of(), spec.whitelist[m_idx].view_of())
+            let sp_bytes = carmack_blood.annotation.format_span_bytes(m_start, m_end)
+            carmack_blood.annotation.ann_set(mut ann, spec.tgidx_pos_key.view_of(), sp_bytes.view_of())
+        } else {
+            carmack_blood.annotation.ann_set(mut ann, spec.tgidx_name.view_of(), spec.no_target.view_of())
+        }
+
+        hdr_buf.clear()
+        carmack_blood.annotation.ann_render_into(ann, mut hdr_buf)
+        carmack_blood.annotation.append_fastq_record(mut out, hdr_buf.view_of(), seq, qual)
+    }
+
+    AssignChunkOut {
+        out_bytes: std.bytes.Bytes.into_vec(move out),
+        total: total,
+        matched: matched,
+        no_left_anchor_pos: no_left_anchor_pos,
+        short_window: short_window,
+        no_match: no_match,
+        target_counts: target_counts,
+        ed_counts: ed_counts,
+        run_counts: run_counts,
+        bad_span: bad_span,
+    }
+}
+
+priv fn build_assign_summary_json(
+    spec: AssignSpec,
+    total: u64,
+    matched: u64,
+    no_left_anchor_pos: u64,
+    short_window: u64,
+    no_match: u64,
+    target_counts: [u64],
+    ed_counts: Map<u64, u64>,
+    run_counts: Map<u64, u64>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"matched\":")
+    out.push_u64(matched)
+    out.push_str(",\"no_left_anchor_pos\":")
+    out.push_u64(no_left_anchor_pos)
+    out.push_str(",\"short_window\":")
+    out.push_u64(short_window)
+    out.push_str(",\"no_match\":")
+    out.push_u64(no_match)
+    out.push_str(",\"target_counts\":{")
+    let first = true
+    for ti in 0..spec.whitelist.len() {
+        if target_counts[ti] > 0u64 {
+            if !first { out.push_byte(',') }
+            first = false
+            carmack_blood.annotation.push_json_bytes_str(mut out, spec.whitelist[ti].view_of())
+            out.push_byte(':')
+            out.push_u64(target_counts[ti])
+        }
+    }
+    out.push_str("},\"edit_distance_counts\":")
+    carmack_blood.annotation.push_u64_map_json(mut out, ed_counts)
+    out.push_str(",\"run_counts\":")
+    carmack_blood.annotation.push_u64_map_json(mut out, run_counts)
+    out.push_str("}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn run_one_assign_chunk(
+    spec: AssignSpec,
+    matcher: carmack_blood.matchers.KmerMatcher,
+    cfg: AssignConfig,
+    is_eof: bool,
+    mut in_buf: std.bytes.Bytes,
+    mut spans: Vec<carmack_blood.annotation.ReadSpan>,
+    fd_out: std.os.Fd,
+    mut total: u64,
+    mut matched: u64,
+    mut no_left_anchor_pos: u64,
+    mut short_window: u64,
+    mut no_match: u64,
+    mut target_counts: Vec<u64>,
+    mut ed_counts: Map<u64, u64>,
+    mut run_counts: Map<u64, u64>,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let consumed = carmack_blood.annotation.parse_complete_records(in_buf.view_of(), cfg.chunk_reads, is_eof, mut spans)?
+    if spans.len() == 0u64 {
+        return false
+    }
+    let n_reads = spans.len()
+    let threads = if cfg.threads == 0u64 { 1u64 } else { cfg.threads }
+    if threads <= 1u64 || n_reads < 256u64 {
+        let co = process_assign_subchunk(spec, matcher, in_buf.view_of(), spans.view_of(), 0u64, n_reads)
+        if co.bad_span { fail std.Malformed { at: 0u64 } }
+        if co.out_bytes.len() > 0u64 { std.sys.Fs.write_all(fd_out, co.out_bytes.view_of())? }
+        total += co.total
+        matched += co.matched
+        no_left_anchor_pos += co.no_left_anchor_pos
+        short_window += co.short_window
+        no_match += co.no_match
+        for ti in 0..co.target_counts.len() { target_counts[ti] += co.target_counts[ti] }
+        carmack_blood.annotation.add_u64_map(mut ed_counts, co.ed_counts)
+        carmack_blood.annotation.add_u64_map(mut run_counts, co.run_counts)
+    } else {
+        let sub_size = (n_reads + threads * 2u64 - 1u64) / (threads * 2u64)
+        if sub_size < 128u64 { sub_size = 128u64 }
+        let n_subs = (n_reads + sub_size - 1u64) / sub_size
+        let spec_ref = spec
+        let m_ref = matcher
+        let src_ref = in_buf.view_of()
+        let spans_view = spans.view_of()
+        let results = std.tasks.for_n_bounded(n_subs, threads) { si =>
+            let lo = si * sub_size
+            let hi = lo + sub_size
+            if hi > n_reads { hi = n_reads }
+            process_assign_subchunk(spec_ref, m_ref, src_ref, spans_view, lo, hi)
+        }
+        for ri in 0..results.len() {
+            let co = results[ri]
+            if co.bad_span { fail std.Malformed { at: 0u64 } }
+            if co.out_bytes.len() > 0u64 { std.sys.Fs.write_all(fd_out, co.out_bytes.view_of())? }
+            total += co.total
+            matched += co.matched
+            no_left_anchor_pos += co.no_left_anchor_pos
+            short_window += co.short_window
+            no_match += co.no_match
+            for ti in 0..co.target_counts.len() { target_counts[ti] += co.target_counts[ti] }
+            carmack_blood.annotation.add_u64_map(mut ed_counts, co.ed_counts)
+            carmack_blood.annotation.add_u64_map(mut run_counts, co.run_counts)
+        }
+    }
+    in_buf.consume(consumed)
+    true
+}
+
+pub fn run_assign_targets(cfg: AssignConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let spec_bytes = std.sys.Fs.read_regular_bounded(cfg.spec_path, 16777216u64)?
+    let spec = load_assign_spec(spec_bytes.view_of())?
+    let matcher = carmack_blood.matchers.build_kmer_matcher_raw(
+        0u64,
+        false,
+        0u64,
+        spec.tgidx_length,
+        false,
+        0u64,
+        spec.up_spacer.clone(),
+        spec.dn_spacer.clone(),
+        spec.whitelist.clone(),
+        spec.k,
+        spec.max_errors,
+    )
+
+    let out_how = if cfg.fifo { std.sys.OpenHow.WriteOnly } else { std.sys.OpenHow.ReadWriteCreateTrunc }
+    let fd_out = std.sys.Fs.open(cfg.out_tgidx_path, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_out)
+
+    let in_buf = std.bytes.Bytes.with_capacity(8388608u64)
+    let spans: Vec<carmack_blood.annotation.ReadSpan> = Vec.with_capacity(cfg.chunk_reads)
+    let target_counts: Vec<u64> = Vec.with_capacity(spec.whitelist.len())
+    for _ in 0..spec.whitelist.len() {
+        target_counts.push(0u64)
+    }
+    let ed_counts: Map<u64, u64> = Map.new()
+    let run_counts: Map<u64, u64> = Map.new()
+    let total: u64 = 0u64
+    let matched: u64 = 0u64
+    let no_left_anchor_pos: u64 = 0u64
+    let short_window: u64 = 0u64
+    let no_match: u64 = 0u64
+    let is_eof = false
+    let min_buf_bytes = cfg.chunk_reads * 256u64
+    if min_buf_bytes < 524288u64 { min_buf_bytes = 524288u64 }
+
+    if cfg.input_path == "-" {
+        while true {
+            while !is_eof && in_buf.len() < min_buf_bytes {
+                let n_read = std.sys.Stdio.read_in(mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+            if in_buf.len() == 0u64 { break }
+            let progressed = run_one_assign_chunk(
+                spec, matcher, cfg, is_eof, mut in_buf, mut spans, fd_out,
+                mut total, mut matched, mut no_left_anchor_pos, mut short_window, mut no_match,
+                mut target_counts, mut ed_counts, mut run_counts,
+            )?
+            if !progressed {
+                if is_eof { break }
+                let n_read = std.sys.Stdio.read_in(mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+        }
+    } else {
+        let fd_in = std.sys.Fs.open(cfg.input_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd_in)
+        while true {
+            while !is_eof && in_buf.len() < min_buf_bytes {
+                let n_read = std.sys.Fs.read_some(fd_in, mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+            if in_buf.len() == 0u64 { break }
+            let progressed = run_one_assign_chunk(
+                spec, matcher, cfg, is_eof, mut in_buf, mut spans, fd_out,
+                mut total, mut matched, mut no_left_anchor_pos, mut short_window, mut no_match,
+                mut target_counts, mut ed_counts, mut run_counts,
+            )?
+            if !progressed {
+                if is_eof { break }
+                let n_read = std.sys.Fs.read_some(fd_in, mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+        }
+    }
+
+    let summary_json = build_assign_summary_json(
+        spec, total, matched, no_left_anchor_pos, short_window, no_match,
+        target_counts.view_of(), ed_counts, run_counts,
+    )
+    std.sys.Fs.write_atomic(cfg.summary_path, summary_json.view_of())?
+    0u8
+}

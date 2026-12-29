@@ -1,0 +1,724 @@
+namespace carmack_blood.prepare_reads
+
+pub const ANCHOR_NONE: u8 = 0u8
+pub const ANCHOR_HOMOPOLYMER: u8 = 1u8
+pub const ANCHOR_FIXED: u8 = 2u8
+
+pub struct RightAnchorSpec {
+    kind: u8
+    base: u8
+    min_run: u64
+    length: u64
+}
+
+pub struct BcLayoutSpec {
+    name: Vec<u8>
+    pos_key: Vec<u8>
+    length: u64
+}
+
+pub struct TargetOutSpec {
+    name: Vec<u8>
+    out_r1: str
+    out_r2: str
+}
+
+pub struct PrepareSpec {
+    has_tgidx: bool
+    tgidx_key: Vec<u8>
+    tgidx_pos_key: Vec<u8>
+    no_target: Vec<u8>
+    umi_name: Vec<u8>
+    umi_pos_key: Vec<u8>
+    umi_length: u64
+    umi_right_anchor: RightAnchorSpec
+    tgidx_right_anchor: RightAnchorSpec
+    barcodes: Vec<BcLayoutSpec>
+    out_none_r1: str
+    out_none_r2: str
+    out_none_barcodes: str
+    targets: Vec<TargetOutSpec>
+}
+
+pub struct PrepareConfig {
+    spec_path: str
+    r1_path: str
+    r2_path: str
+    summary_path: str
+    fifo: bool
+    threads: u64
+    chunk_reads: u64
+}
+
+priv struct PairedRecord {
+    r1_hdr_s: u64
+    r1_hdr_e: u64
+    r1_seq_s: u64
+    r1_seq_e: u64
+    r1_qual_s: u64
+    r1_qual_e: u64
+    r2_hdr_s: u64
+    r2_hdr_e: u64
+    r2_seq_s: u64
+    r2_seq_e: u64
+    r2_qual_s: u64
+    r2_qual_e: u64
+}
+
+priv struct MatchedWrite {
+    target_idx: u64
+    r1_s: u64
+    r1_e: u64
+    r2_s: u64
+    r2_e: u64
+}
+
+priv struct PrepareChunkOut {
+    none_r1: Vec<u8>
+    none_r2: Vec<u8>
+    none_bc: Vec<u8>
+    matched_r1: Vec<u8>
+    matched_r2: Vec<u8>
+    matched_writes: Vec<MatchedWrite>
+    total: u64
+    unmatched: u64
+    insert_not_sequenced: u64
+    target_counts: Vec<u64>
+    err_msg: str
+}
+
+priv fn parse_anchor_spec(cur: std.json.Cursor) -> RightAnchorSpec fails { std.json.Bad } {
+    let kind_s = cur.str_or("kind", "NONE")?
+    let kind: u8 = if kind_s == "HOMOPOLYMER" {
+        ANCHOR_HOMOPOLYMER
+    } else if kind_s == "FIXED" {
+        ANCHOR_FIXED
+    } else {
+        ANCHOR_NONE
+    }
+    let base_s = cur.str_or("base", "")?
+    let base_b = std.bytes.of_str(base_s)
+    let base: u8 = if base_b.len() > 0u64 { base_b[0] } else { 0u8 }
+    let min_run = cur.u64_or("min_run", 0u64)?
+    let length = cur.u64_or("length", 0u64)?
+    RightAnchorSpec {
+        kind: kind,
+        base: base,
+        min_run: min_run,
+        length: length,
+    }
+}
+
+pub fn load_prepare_spec(raw: [u8]) -> PrepareSpec fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let has_tgidx = root.bool_or("has_tgidx", false)?
+    let tgidx_key = std.bytes.of_str(root.str_or("tgidx_key", "")?)
+    let tgidx_pos_key = std.bytes.of_str(root.str_or("tgidx_pos_key", "")?)
+    let no_target = std.bytes.of_str(root.str_or("no_target", "NONE")?)
+    let umi_name = std.bytes.of_str(root.field("umi_name")?.as_str()?)
+    let umi_pos_key = std.bytes.of_str(root.field("umi_pos_key")?.as_str()?)
+    let umi_length = root.field("umi_length")?.as_u64()?
+    let umi_right_anchor = parse_anchor_spec(root.field("umi_right_anchor")?)?
+    let tgidx_right_anchor = parse_anchor_spec(root.field("tgidx_right_anchor")?)?
+
+    let barcodes: Vec<BcLayoutSpec> = []
+    let bc_cur = root.field("barcodes")?
+    let m_bc = bc_cur
+    while m_bc.next_elem()? is .Some(elem) {
+        barcodes.push(BcLayoutSpec {
+            name: std.bytes.of_str(elem.field("name")?.as_str()?),
+            pos_key: std.bytes.of_str(elem.field("pos_key")?.as_str()?),
+            length: elem.field("length")?.as_u64()?,
+        })
+    }
+
+    let out_none_r1 = root.field("out_none_r1")?.as_str()?
+    let out_none_r2 = root.field("out_none_r2")?.as_str()?
+    let out_none_barcodes = root.field("out_none_barcodes")?.as_str()?
+
+    let targets: Vec<TargetOutSpec> = []
+    let t_cur = root.field("targets")?
+    let m_t = t_cur
+    while m_t.next_elem()? is .Some(elem) {
+        targets.push(TargetOutSpec {
+            name: std.bytes.of_str(elem.field("name")?.as_str()?),
+            out_r1: elem.field("out_r1")?.as_str()?,
+            out_r2: elem.field("out_r2")?.as_str()?,
+        })
+    }
+
+    PrepareSpec {
+        has_tgidx: has_tgidx,
+        tgidx_key: tgidx_key,
+        tgidx_pos_key: tgidx_pos_key,
+        no_target: no_target,
+        umi_name: umi_name,
+        umi_pos_key: umi_pos_key,
+        umi_length: umi_length,
+        umi_right_anchor: umi_right_anchor,
+        tgidx_right_anchor: tgidx_right_anchor,
+        barcodes: barcodes,
+        out_none_r1: out_none_r1,
+        out_none_r2: out_none_r2,
+        out_none_barcodes: out_none_barcodes,
+        targets: targets,
+    }
+}
+
+priv fn insert_start(reference: u64, anchor: RightAnchorSpec, seq: [u8]) -> u64 {
+    if anchor.kind == ANCHOR_NONE {
+        return reference
+    }
+    if anchor.kind == ANCHOR_HOMOPOLYMER {
+        let run = carmack_blood.tgidx.locate_anchor_run(seq, reference, anchor.base, anchor.min_run)
+        return run.end
+    }
+    reference + anchor.length
+}
+
+priv fn safe_slice(s: [u8], lo: u64, hi: u64) -> [u8] {
+    let n = s.len()
+    let a = if lo > n { n } else { lo }
+    let b = if hi > n { n } else { hi }
+    if b < a { b = a }
+    s[a..b]
+}
+
+priv fn find_target_idx(targets: [TargetOutSpec], name: [u8]) -> Option<u64> {
+    for i in 0..targets.len() {
+        if carmack_blood.annotation.bytes_eq(targets[i].name.view_of(), name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn process_prepare_subchunk(
+    spec: PrepareSpec,
+    r1_src: [u8],
+    r2_src: [u8],
+    pairs: [PairedRecord],
+    lo: u64,
+    hi: u64,
+) -> PrepareChunkOut {
+    let n = hi - lo
+    let n_targets = spec.targets.len()
+    let none_r1 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
+    let none_r2 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
+    let none_bc = std.bytes.Bytes.with_capacity(n * 120u64 + 64u64)
+    let matched_r1 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
+    let matched_r2 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
+    let matched_writes: Vec<MatchedWrite> = Vec.with_capacity(n)
+    let target_counts: Vec<u64> = Vec.with_capacity(n_targets)
+    for _ in 0..n_targets {
+        target_counts.push(0u64)
+    }
+
+    let bc_seq_buf = std.bytes.Bytes.with_capacity(128u64)
+    let bc_qual_buf = std.bytes.Bytes.with_capacity(128u64)
+    let hdr_buf = std.bytes.Bytes.with_capacity(256u64)
+
+    let total: u64 = 0u64
+    let unmatched: u64 = 0u64
+    let insert_not_seq: u64 = 0u64
+    let err_msg = ""
+
+    for i in lo..hi {
+        total += 1u64
+        let pr = pairs[i]
+        let r1_hdr = r1_src[pr.r1_hdr_s..pr.r1_hdr_e]
+        let r1_seq = r1_src[pr.r1_seq_s..pr.r1_seq_e]
+        let r1_qual = r1_src[pr.r1_qual_s..pr.r1_qual_e]
+        let r2_hdr = r2_src[pr.r2_hdr_s..pr.r2_hdr_e]
+        let r2_seq = r2_src[pr.r2_seq_s..pr.r2_seq_e]
+        let r2_qual = r2_src[pr.r2_qual_s..pr.r2_qual_e]
+
+        let ann = carmack_blood.annotation.parse_annotation(r1_hdr)
+        let r1_id = ann.read_id.view_of()
+
+        let is_unmatched = true
+        let tg_bytes = b""
+        if spec.has_tgidx {
+            match carmack_blood.annotation.ann_get(ann, spec.tgidx_key.view_of()) {
+                .Some(tv) => {
+                    if !carmack_blood.annotation.bytes_eq(tv, spec.no_target.view_of()) {
+                        is_unmatched = false
+                        tg_bytes = tv
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        if is_unmatched {
+            let umi_pos_val = match carmack_blood.annotation.ann_get(ann, spec.umi_pos_key.view_of()) {
+                .Some(v) => v,
+                .None => {
+                    err_msg = "Read is missing expected UMI position tag"
+                    break
+                }
+            }
+            let umi_sp = match carmack_blood.annotation.parse_span(umi_pos_val) {
+                .Some(sp) => sp,
+                .None => {
+                    err_msg = "Malformed UMI position span"
+                    break
+                }
+            }
+            let cut = insert_start(umi_sp.end, spec.umi_right_anchor, r1_seq)
+            if cut >= r1_seq.len() {
+                insert_not_seq += 1u64
+                continue
+            }
+
+            // Build barcodes sequence & quality matching ScrnaWriter.write_read exactly.
+            bc_seq_buf.clear()
+            bc_qual_buf.clear()
+            let bc_ok = true
+            for bi in 0..spec.barcodes.len() {
+                let bc = spec.barcodes[bi]
+                let bv = match carmack_blood.annotation.ann_get(ann, bc.name.view_of()) {
+                    .Some(v) => v,
+                    .None => {
+                        err_msg = "Read is missing expected barcode value tag"
+                        bc_ok = false
+                        break
+                    }
+                }
+                let bp = match carmack_blood.annotation.ann_get(ann, bc.pos_key.view_of()) {
+                    .Some(v) => v,
+                    .None => {
+                        err_msg = "Read is missing expected barcode position tag"
+                        bc_ok = false
+                        break
+                    }
+                }
+                let bsp = match carmack_blood.annotation.parse_span(bp) {
+                    .Some(sp) => sp,
+                    .None => {
+                        err_msg = "Malformed barcode position span"
+                        bc_ok = false
+                        break
+                    }
+                }
+                bc_seq_buf.push_bytes(bv)
+                bc_qual_buf.push_bytes(safe_slice(r1_qual, bsp.start, bsp.start + bc.length))
+            }
+            if !bc_ok { break }
+
+            let umi_val = match carmack_blood.annotation.ann_get(ann, spec.umi_name.view_of()) {
+                .Some(v) => v,
+                .None => {
+                    err_msg = "Read is missing expected UMI value tag"
+                    break
+                }
+            }
+            bc_seq_buf.push_bytes(umi_val)
+            bc_qual_buf.push_bytes(safe_slice(r1_qual, umi_sp.start, umi_sp.start + spec.umi_length))
+
+            carmack_blood.annotation.append_fastq_record(
+                mut none_r1,
+                r1_id,
+                safe_slice(r1_seq, cut, r1_seq.len()),
+                safe_slice(r1_qual, cut, r1_qual.len()),
+            )
+            let r2_id = carmack_blood.annotation.parse_read_id(r2_hdr)
+            carmack_blood.annotation.append_fastq_record(mut none_r2, r2_id, r2_seq, r2_qual)
+            carmack_blood.annotation.append_fastq_record(
+                mut none_bc,
+                r1_id,
+                bc_seq_buf.view_of(),
+                bc_qual_buf.view_of(),
+            )
+            unmatched += 1u64
+        } else {
+            let tg_pos_val = match carmack_blood.annotation.ann_get(ann, spec.tgidx_pos_key.view_of()) {
+                .Some(v) => v,
+                .None => {
+                    err_msg = "Read carries target index but no target position tag"
+                    break
+                }
+            }
+            let tg_sp = match carmack_blood.annotation.parse_span(tg_pos_val) {
+                .Some(sp) => sp,
+                .None => {
+                    err_msg = "Malformed target position span"
+                    break
+                }
+            }
+            let cut = insert_start(tg_sp.end, spec.tgidx_right_anchor, r1_seq)
+
+            // Validate UMI tag presence BEFORE insert_not_sequenced (matches read_preparer.py).
+            let umi_val = match carmack_blood.annotation.ann_get(ann, spec.umi_name.view_of()) {
+                .Some(v) => v,
+                .None => {
+                    err_msg = "Read carries no UMI tag"
+                    break
+                }
+            }
+
+            if cut >= r1_seq.len() {
+                insert_not_seq += 1u64
+                continue
+            }
+
+            let t_idx = match find_target_idx(spec.targets.view_of(), tg_bytes) {
+                .Some(idx) => idx,
+                .None => {
+                    err_msg = "No open output bucket for target index"
+                    break
+                }
+            }
+
+            hdr_buf.clear()
+            hdr_buf.push_bytes(r1_id)
+            hdr_buf.push_str("|CB=")
+            let bc_ok = true
+            for bi in 0..spec.barcodes.len() {
+                let bc = spec.barcodes[bi]
+                let bv = match carmack_blood.annotation.ann_get(ann, bc.name.view_of()) {
+                    .Some(v) => v,
+                    .None => {
+                        err_msg = "Missing barcode component for full barcode construction"
+                        bc_ok = false
+                        break
+                    }
+                }
+                hdr_buf.push_bytes(bv)
+            }
+            if !bc_ok { break }
+            hdr_buf.push_str("|UR=")
+            hdr_buf.push_bytes(umi_val)
+
+            let r1_s = matched_r1.len()
+            carmack_blood.annotation.append_fastq_record(
+                mut matched_r1,
+                hdr_buf.view_of(),
+                safe_slice(r1_seq, cut, r1_seq.len()),
+                safe_slice(r1_qual, cut, r1_qual.len()),
+            )
+            let r1_e = matched_r1.len()
+
+            let r2_s = matched_r2.len()
+            carmack_blood.annotation.append_fastq_record(
+                mut matched_r2,
+                hdr_buf.view_of(),
+                r2_seq,
+                r2_qual,
+            )
+            let r2_e = matched_r2.len()
+
+            matched_writes.push(MatchedWrite {
+                target_idx: t_idx,
+                r1_s: r1_s,
+                r1_e: r1_e,
+                r2_s: r2_s,
+                r2_e: r2_e,
+            })
+            target_counts[t_idx] += 1u64
+        }
+    }
+
+    PrepareChunkOut {
+        none_r1: std.bytes.Bytes.into_vec(move none_r1),
+        none_r2: std.bytes.Bytes.into_vec(move none_r2),
+        none_bc: std.bytes.Bytes.into_vec(move none_bc),
+        matched_r1: std.bytes.Bytes.into_vec(move matched_r1),
+        matched_r2: std.bytes.Bytes.into_vec(move matched_r2),
+        matched_writes: matched_writes,
+        total: total,
+        unmatched: unmatched,
+        insert_not_sequenced: insert_not_seq,
+        target_counts: target_counts,
+        err_msg: err_msg,
+    }
+}
+
+priv fn flush_chunk_out(
+    co: PrepareChunkOut,
+    fd_none_r1: std.os.Fd,
+    fd_none_r2: std.os.Fd,
+    fd_none_bc: std.os.Fd,
+    target_fds: [std.os.Fd],
+    mut total: u64,
+    mut unmatched: u64,
+    mut insert_not_seq: u64,
+    mut target_counts: Vec<u64>,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if co.err_msg.len() > 0u64 {
+        return co.err_msg.clone()
+    }
+    if co.none_r1.len() > 0u64 {
+        std.sys.Fs.write_all(fd_none_r1, co.none_r1.view_of())?
+        std.sys.Fs.write_all(fd_none_r2, co.none_r2.view_of())?
+        std.sys.Fs.write_all(fd_none_bc, co.none_bc.view_of())?
+    }
+    let mr1 = co.matched_r1.view_of()
+    let mr2 = co.matched_r2.view_of()
+    for wi in 0..co.matched_writes.len() {
+        let w = co.matched_writes[wi]
+        let f_r1 = target_fds[w.target_idx * 2u64]
+        let f_r2 = target_fds[w.target_idx * 2u64 + 1u64]
+        std.sys.Fs.write_all(f_r1, mr1[w.r1_s..w.r1_e])?
+        std.sys.Fs.write_all(f_r2, mr2[w.r2_s..w.r2_e])?
+    }
+    total += co.total
+    unmatched += co.unmatched
+    insert_not_seq += co.insert_not_sequenced
+    for ti in 0..co.target_counts.len() {
+        target_counts[ti] += co.target_counts[ti]
+    }
+    ""
+}
+
+priv fn build_prepare_summary_json(
+    spec: PrepareSpec,
+    total: u64,
+    unmatched: u64,
+    insert_not_seq: u64,
+    target_counts: [u64],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"unmatched\":")
+    out.push_u64(unmatched)
+    out.push_str(",\"insert_not_sequenced\":")
+    out.push_u64(insert_not_seq)
+    out.push_str(",\"target_counts\":{")
+    let first = true
+    for ti in 0..spec.targets.len() {
+        if target_counts[ti] > 0u64 {
+            if !first { out.push_byte(',') }
+            first = false
+            carmack_blood.annotation.push_json_bytes_str(mut out, spec.targets[ti].name.view_of())
+            out.push_byte(':')
+            out.push_u64(target_counts[ti])
+        }
+    }
+    out.push_str("}}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy_span_to_buf(
+    src: [u8],
+    sp: carmack_blood.annotation.ReadSpan,
+    mut dst: std.bytes.Bytes,
+) -> (u64, u64, u64, u64, u64, u64) {
+    let hs = dst.len()
+    dst.push_bytes(src[sp.hdr_s..sp.hdr_e])
+    let he = dst.len()
+    let ss = dst.len()
+    dst.push_bytes(src[sp.seq_s..sp.seq_e])
+    let se = dst.len()
+    let qs = dst.len()
+    dst.push_bytes(src[sp.qual_s..sp.qual_e])
+    let qe = dst.len()
+    (hs, he, ss, se, qs, qe)
+}
+
+pub fn run_prepare_reads(cfg: PrepareConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let spec_bytes = std.sys.Fs.read_regular_bounded(cfg.spec_path, 16777216u64)?
+    let spec = load_prepare_spec(spec_bytes.view_of())?
+
+    // Open inputs BEFORE outputs? Wait: Python spawns both decompressors and compressors
+    // before launching us, so opening outputs in exact Python spawn order avoids FIFO deadlock.
+    let out_how = if cfg.fifo { std.sys.OpenHow.WriteOnly } else { std.sys.OpenHow.ReadWriteCreateTrunc }
+    let fd_none_r1 = std.sys.Fs.open(spec.out_none_r1, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_none_r1)
+    let fd_none_r2 = std.sys.Fs.open(spec.out_none_r2, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_none_r2)
+    let fd_none_bc = std.sys.Fs.open(spec.out_none_barcodes, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_none_bc)
+
+    let target_fds: Vec<std.os.Fd> = []
+    defer carmack_blood.annotation.close_all_fds(move target_fds)
+    for ti in 0..spec.targets.len() {
+        let fr1 = std.sys.Fs.open(spec.targets[ti].out_r1, out_how)?
+        target_fds.push(move fr1)
+        let fr2 = std.sys.Fs.open(spec.targets[ti].out_r2, out_how)?
+        target_fds.push(move fr2)
+    }
+
+    let fd_r1 = std.sys.Fs.open(cfg.r1_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd_r1)
+    let fd_r2 = std.sys.Fs.open(cfg.r2_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd_r2)
+
+    let r1_buf = std.bytes.Bytes.with_capacity(8388608u64)
+    let r2_buf = std.bytes.Bytes.with_capacity(8388608u64)
+    let r1_spans: Vec<carmack_blood.annotation.ReadSpan> = Vec.with_capacity(cfg.chunk_reads)
+    let r2_spans: Vec<carmack_blood.annotation.ReadSpan> = Vec.with_capacity(cfg.chunk_reads)
+    let r2_pos: u64 = 0u64
+    let r2_eof = false
+    let r1_eof = false
+    let last_r2_id: Vec<u8> = []
+    let saw_r2 = false
+
+    let matched_r2_buf = std.bytes.Bytes.with_capacity(4194304u64)
+    let pairs: Vec<PairedRecord> = Vec.with_capacity(cfg.chunk_reads)
+
+    let n_targets = spec.targets.len()
+    let total_counts: Vec<u64> = Vec.with_capacity(n_targets)
+    for _ in 0..n_targets {
+        total_counts.push(0u64)
+    }
+    let total: u64 = 0u64
+    let unmatched: u64 = 0u64
+    let insert_not_seq: u64 = 0u64
+    let threads = if cfg.threads == 0u64 { 1u64 } else { cfg.threads }
+
+    let min_buf_bytes = cfg.chunk_reads * 256u64
+    if min_buf_bytes < 524288u64 { min_buf_bytes = 524288u64 }
+
+    while true {
+        while !r1_eof && r1_buf.len() < min_buf_bytes {
+            let n_read = std.sys.Fs.read_some(fd_r1, mut r1_buf)?
+            if n_read == 0u64 { r1_eof = true }
+        }
+        if r1_buf.len() == 0u64 { break }
+
+        let r1_consumed = carmack_blood.annotation.parse_complete_records(
+            r1_buf.view_of(), cfg.chunk_reads, r1_eof, mut r1_spans
+        )?
+        if r1_spans.len() == 0u64 {
+            if r1_eof { break }
+            let n_read = std.sys.Fs.read_some(fd_r1, mut r1_buf)?
+            if n_read == 0u64 { r1_eof = true }
+            continue
+        }
+
+        // Pair every R1 record in this chunk against the advancing R2 stream.
+        matched_r2_buf.clear()
+        pairs.clear()
+        let r1_src = r1_buf.view_of()
+        for ri in 0..r1_spans.len() {
+            let sp1 = r1_spans[ri]
+            let r1_id = carmack_blood.annotation.parse_read_id(r1_src[sp1.hdr_s..sp1.hdr_e])
+            let found = false
+            while !found {
+                if r2_pos >= r2_spans.len() {
+                    r2_pos = 0u64
+                    r2_spans.clear()
+                    while !r2_eof && r2_buf.len() < min_buf_bytes {
+                        let n_read = std.sys.Fs.read_some(fd_r2, mut r2_buf)?
+                        if n_read == 0u64 { r2_eof = true }
+                    }
+                    if r2_buf.len() == 0u64 { break }
+                    let r2_consumed = carmack_blood.annotation.parse_complete_records(
+                        r2_buf.view_of(), cfg.chunk_reads, r2_eof, mut r2_spans
+                    )?
+                    if r2_spans.len() == 0u64 {
+                        if r2_eof { break }
+                        let n_read = std.sys.Fs.read_some(fd_r2, mut r2_buf)?
+                        if n_read == 0u64 { r2_eof = true }
+                        continue
+                    }
+                    // Keep consumed bytes alive? We cannot consume before reading spans!
+                    // Instead, handle per-batch below after resetting.
+                    r2_pos = 0u64
+                    // Wait: we must not consume r2_buf before iterating r2_spans!
+                    // Copy matched records out and consume r2_buf only when r2_pos reaches r2_spans.len().
+                    let _ = r2_consumed
+                }
+                // Guard against empty refill
+                if r2_pos >= r2_spans.len() { break }
+                let sp2 = r2_spans[r2_pos]
+                let r2_src = r2_buf.view_of()
+                let r2_id = carmack_blood.annotation.parse_read_id(r2_src[sp2.hdr_s..sp2.hdr_e])
+                saw_r2 = true
+                last_r2_id = r2_id.to_vec()
+                r2_pos += 1u64
+                if carmack_blood.annotation.bytes_eq(r2_id, r1_id) {
+                    let (hs2, he2, ss2, se2, qs2, qe2) = copy_span_to_buf(r2_src, sp2, mut matched_r2_buf)
+                    pairs.push(PairedRecord {
+                        r1_hdr_s: sp1.hdr_s,
+                        r1_hdr_e: sp1.hdr_e,
+                        r1_seq_s: sp1.seq_s,
+                        r1_seq_e: sp1.seq_e,
+                        r1_qual_s: sp1.qual_s,
+                        r1_qual_e: sp1.qual_e,
+                        r2_hdr_s: hs2,
+                        r2_hdr_e: he2,
+                        r2_seq_s: ss2,
+                        r2_seq_e: se2,
+                        r2_qual_s: qs2,
+                        r2_qual_e: qe2,
+                    })
+                    found = true
+                }
+                // When we finish this batch of r2_spans, consume exactly up to last span's end.
+                if r2_pos >= r2_spans.len() {
+                    let last_sp = r2_spans[r2_spans.len() - 1u64]
+                    let drop_to = last_sp.qual_e
+                    if drop_to < r2_buf.len() && r2_buf.view_of()[drop_to] == '\r' { drop_to += 1u64 }
+                    if drop_to < r2_buf.len() && r2_buf.view_of()[drop_to] == '\n' { drop_to += 1u64 }
+                    r2_buf.consume(drop_to)
+                    r2_spans.clear()
+                    r2_pos = 0u64
+                }
+            }
+            if !found {
+                let msg = std.bytes.Bytes.with_capacity(256u64)
+                msg.push_str("R1 read '")
+                msg.push_bytes(r1_id)
+                msg.push_str("' has no matching read in R2: ")
+                if !saw_r2 {
+                    msg.push_str("the R2 stream was empty")
+                } else {
+                    msg.push_str("the R2 stream was exhausted after read '")
+                    msg.push_bytes(last_r2_id.view_of())
+                    msg.push_byte('\'')
+                }
+                msg.push_byte('\n')
+                std.sys.Stdio.write_err_bytes(msg.view_of())?
+                return 1u8
+            }
+        }
+
+        let n_pairs = pairs.len()
+        if threads <= 1u64 || n_pairs < 256u64 {
+            let co = process_prepare_subchunk(
+                spec, r1_buf.view_of(), matched_r2_buf.view_of(), pairs.view_of(), 0u64, n_pairs
+            )
+            let err = flush_chunk_out(
+                co, fd_none_r1, fd_none_r2, fd_none_bc, target_fds.view_of(),
+                mut total, mut unmatched, mut insert_not_seq, mut total_counts,
+            )?
+            if err.len() > 0u64 {
+                std.sys.Stdio.eprintln(err)
+                return 1u8
+            }
+        } else {
+            let sub_size = (n_pairs + threads * 2u64 - 1u64) / (threads * 2u64)
+            if sub_size < 128u64 { sub_size = 128u64 }
+            let n_subs = (n_pairs + sub_size - 1u64) / sub_size
+            let spec_ref = spec
+            let r1_ref = r1_buf.view_of()
+            let r2_ref = matched_r2_buf.view_of()
+            let pairs_view = pairs.view_of()
+            let results = std.tasks.for_n_bounded(n_subs, threads) { si =>
+                let lo = si * sub_size
+                let hi = lo + sub_size
+                if hi > n_pairs { hi = n_pairs }
+                process_prepare_subchunk(spec_ref, r1_ref, r2_ref, pairs_view, lo, hi)
+            }
+            for ri in 0..results.len() {
+                let err = flush_chunk_out(
+                    results[ri], fd_none_r1, fd_none_r2, fd_none_bc, target_fds.view_of(),
+                    mut total, mut unmatched, mut insert_not_seq, mut total_counts,
+                )?
+                if err.len() > 0u64 {
+                    std.sys.Stdio.eprintln(err)
+                    return 1u8
+                }
+            }
+        }
+
+        r1_buf.consume(r1_consumed)
+    }
+
+    let summary_json = build_prepare_summary_json(spec, total, unmatched, insert_not_seq, total_counts.view_of())
+    std.sys.Fs.write_atomic(cfg.summary_path, summary_json.view_of())?
+    0u8
+}

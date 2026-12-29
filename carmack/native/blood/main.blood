@@ -929,89 +929,301 @@ priv fn run_extract_barcodes(cfg: ExtractConfig) -> u8 needs { std.sys.Fs, std.s
     0u8
 }
 
+priv fn main_extract_barcodes(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cfg = ExtractConfig {
+        spec_path: "",
+        input_path: "",
+        out_all_path: "",
+        out_valid_path: "",
+        out_annotated_path: "",
+        summary_path: "",
+        fast: false,
+        fifo: false,
+        threads: 1u64,
+        chunk_reads: 8192u64,
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--spec" && i + 1u64 < args.len() {
+            cfg.spec_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--input" && i + 1u64 < args.len() {
+            cfg.input_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out-all" && i + 1u64 < args.len() {
+            cfg.out_all_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out-valid" && i + 1u64 < args.len() {
+            cfg.out_valid_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out-annotated" && i + 1u64 < args.len() {
+            cfg.out_annotated_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--summary" && i + 1u64 < args.len() {
+            cfg.summary_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--threads" && i + 1u64 < args.len() {
+            cfg.threads = std.num.parse_u64(args[i + 1u64]) ?? 1u64
+            if cfg.threads == 0u64 { cfg.threads = 1u64 }
+            i += 2u64
+        } else if a == "--chunk-reads" && i + 1u64 < args.len() {
+            cfg.chunk_reads = std.num.parse_u64(args[i + 1u64]) ?? 8192u64
+            if cfg.chunk_reads == 0u64 { cfg.chunk_reads = 8192u64 }
+            i += 2u64
+        } else if a == "--fast" {
+            cfg.fast = true
+            i += 1u64
+        } else if a == "--fifo" {
+            cfg.fifo = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown arg: $a")
+            return 2u8
+        }
+    }
+    if cfg.spec_path.len() == 0u64
+        || cfg.input_path.len() == 0u64
+        || cfg.out_all_path.len() == 0u64
+        || cfg.out_valid_path.len() == 0u64
+        || cfg.out_annotated_path.len() == 0u64
+        || cfg.summary_path.len() == 0u64
+    {
+        std.sys.Stdio.eprintln("missing required path argument")
+        return 2u8
+    }
+    run_extract_barcodes(cfg) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error")
+            1u8
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("bad spec json")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("malformed fastq")
+            1u8
+        }
+    }
+}
+
+priv fn main_extract_umis(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cfg = carmack_blood.umi.UmiConfig {
+        spec_path: "",
+        input_path: "",
+        out_umi_path: "",
+        summary_path: "",
+        fifo: false,
+        threads: 1u64,
+        chunk_reads: 8192u64,
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--spec" && i + 1u64 < args.len() {
+            cfg.spec_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--input" && i + 1u64 < args.len() {
+            cfg.input_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out-umi" && i + 1u64 < args.len() {
+            cfg.out_umi_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--summary" && i + 1u64 < args.len() {
+            cfg.summary_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--threads" && i + 1u64 < args.len() {
+            cfg.threads = std.num.parse_u64(args[i + 1u64]) ?? 1u64
+            if cfg.threads == 0u64 { cfg.threads = 1u64 }
+            i += 2u64
+        } else if a == "--chunk-reads" && i + 1u64 < args.len() {
+            cfg.chunk_reads = std.num.parse_u64(args[i + 1u64]) ?? 8192u64
+            if cfg.chunk_reads == 0u64 { cfg.chunk_reads = 8192u64 }
+            i += 2u64
+        } else if a == "--fifo" {
+            cfg.fifo = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown arg: $a")
+            return 2u8
+        }
+    }
+    if cfg.spec_path.len() == 0u64
+        || cfg.input_path.len() == 0u64
+        || cfg.out_umi_path.len() == 0u64
+        || cfg.summary_path.len() == 0u64
+    {
+        std.sys.Stdio.eprintln("missing required path argument")
+        return 2u8
+    }
+    carmack_blood.umi.run_extract_umis(cfg) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error")
+            1u8
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("bad spec json")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("malformed fastq")
+            1u8
+        }
+    }
+}
+
+priv fn main_assign_targets(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cfg = carmack_blood.assign_targets.AssignConfig {
+        spec_path: "",
+        input_path: "",
+        out_tgidx_path: "",
+        summary_path: "",
+        fifo: false,
+        threads: 1u64,
+        chunk_reads: 8192u64,
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--spec" && i + 1u64 < args.len() {
+            cfg.spec_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--input" && i + 1u64 < args.len() {
+            cfg.input_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out-tgidx" && i + 1u64 < args.len() {
+            cfg.out_tgidx_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--summary" && i + 1u64 < args.len() {
+            cfg.summary_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--threads" && i + 1u64 < args.len() {
+            cfg.threads = std.num.parse_u64(args[i + 1u64]) ?? 1u64
+            if cfg.threads == 0u64 { cfg.threads = 1u64 }
+            i += 2u64
+        } else if a == "--chunk-reads" && i + 1u64 < args.len() {
+            cfg.chunk_reads = std.num.parse_u64(args[i + 1u64]) ?? 8192u64
+            if cfg.chunk_reads == 0u64 { cfg.chunk_reads = 8192u64 }
+            i += 2u64
+        } else if a == "--fifo" {
+            cfg.fifo = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown arg: $a")
+            return 2u8
+        }
+    }
+    if cfg.spec_path.len() == 0u64
+        || cfg.input_path.len() == 0u64
+        || cfg.out_tgidx_path.len() == 0u64
+        || cfg.summary_path.len() == 0u64
+    {
+        std.sys.Stdio.eprintln("missing required path argument")
+        return 2u8
+    }
+    carmack_blood.assign_targets.run_assign_targets(cfg) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error")
+            1u8
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("bad spec json")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("malformed fastq")
+            1u8
+        }
+    }
+}
+
+priv fn main_prepare_reads(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cfg = carmack_blood.prepare_reads.PrepareConfig {
+        spec_path: "",
+        r1_path: "",
+        r2_path: "",
+        summary_path: "",
+        fifo: false,
+        threads: 1u64,
+        chunk_reads: 8192u64,
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--spec" && i + 1u64 < args.len() {
+            cfg.spec_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--r1" && i + 1u64 < args.len() {
+            cfg.r1_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--r2" && i + 1u64 < args.len() {
+            cfg.r2_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--summary" && i + 1u64 < args.len() {
+            cfg.summary_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--threads" && i + 1u64 < args.len() {
+            cfg.threads = std.num.parse_u64(args[i + 1u64]) ?? 1u64
+            if cfg.threads == 0u64 { cfg.threads = 1u64 }
+            i += 2u64
+        } else if a == "--chunk-reads" && i + 1u64 < args.len() {
+            cfg.chunk_reads = std.num.parse_u64(args[i + 1u64]) ?? 8192u64
+            if cfg.chunk_reads == 0u64 { cfg.chunk_reads = 8192u64 }
+            i += 2u64
+        } else if a == "--fifo" {
+            cfg.fifo = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown arg: $a")
+            return 2u8
+        }
+    }
+    if cfg.spec_path.len() == 0u64
+        || cfg.r1_path.len() == 0u64
+        || cfg.r2_path.len() == 0u64
+        || cfg.summary_path.len() == 0u64
+    {
+        std.sys.Stdio.eprintln("missing required path argument")
+        return 2u8
+    }
+    carmack_blood.prepare_reads.run_prepare_reads(cfg) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error")
+            1u8
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("bad spec json")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("malformed fastq")
+            1u8
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        if args.len() == 0u64 || args[0] != "extract-barcodes" {
-            std.sys.Stdio.eprintln("usage: carmack-blood extract-barcodes --spec SPEC.json --input IN.fastq|- --out-all PATH --out-valid PATH --out-annotated PATH --summary PATH [--fast] [--fifo] [--threads N] [--chunk-reads N]")
+        if args.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: carmack-blood <extract-barcodes|extract-umis|assign-targets|prepare-reads> ...")
             return 2u8
         }
-        let cfg = ExtractConfig {
-            spec_path: "",
-            input_path: "",
-            out_all_path: "",
-            out_valid_path: "",
-            out_annotated_path: "",
-            summary_path: "",
-            fast: false,
-            fifo: false,
-            threads: 1u64,
-            chunk_reads: 8192u64,
+        let sub = args[0]
+        if sub == "extract-barcodes" {
+            return main_extract_barcodes(args.view_of())
         }
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a = args[i]
-            if a == "--spec" && i + 1u64 < args.len() {
-                cfg.spec_path = args[i + 1u64].clone()
-                i += 2u64
-            } else if a == "--input" && i + 1u64 < args.len() {
-                cfg.input_path = args[i + 1u64].clone()
-                i += 2u64
-            } else if a == "--out-all" && i + 1u64 < args.len() {
-                cfg.out_all_path = args[i + 1u64].clone()
-                i += 2u64
-            } else if a == "--out-valid" && i + 1u64 < args.len() {
-                cfg.out_valid_path = args[i + 1u64].clone()
-                i += 2u64
-            } else if a == "--out-annotated" && i + 1u64 < args.len() {
-                cfg.out_annotated_path = args[i + 1u64].clone()
-                i += 2u64
-            } else if a == "--summary" && i + 1u64 < args.len() {
-                cfg.summary_path = args[i + 1u64].clone()
-                i += 2u64
-            } else if a == "--threads" && i + 1u64 < args.len() {
-                cfg.threads = std.num.parse_u64(args[i + 1u64]) ?? 1u64
-                if cfg.threads == 0u64 { cfg.threads = 1u64 }
-                i += 2u64
-            } else if a == "--chunk-reads" && i + 1u64 < args.len() {
-                cfg.chunk_reads = std.num.parse_u64(args[i + 1u64]) ?? 8192u64
-                if cfg.chunk_reads == 0u64 { cfg.chunk_reads = 8192u64 }
-                i += 2u64
-            } else if a == "--fast" {
-                cfg.fast = true
-                i += 1u64
-            } else if a == "--fifo" {
-                cfg.fifo = true
-                i += 1u64
-            } else {
-                std.sys.Stdio.eprintln("unknown arg: $a")
-                return 2u8
-            }
+        if sub == "extract-umis" {
+            return main_extract_umis(args.view_of())
         }
-        if cfg.spec_path.len() == 0u64
-            || cfg.input_path.len() == 0u64
-            || cfg.out_all_path.len() == 0u64
-            || cfg.out_valid_path.len() == 0u64
-            || cfg.out_annotated_path.len() == 0u64
-            || cfg.summary_path.len() == 0u64
-        {
-            std.sys.Stdio.eprintln("missing required path argument")
-            return 2u8
+        if sub == "assign-targets" {
+            return main_assign_targets(args.view_of())
         }
-        let rc = run_extract_barcodes(cfg) catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("io error")
-                return 1u8
-            }
-            std.json.Bad { .. } => {
-                std.sys.Stdio.eprintln("bad spec json")
-                return 1u8
-            }
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("malformed fastq")
-                return 1u8
-            }
+        if sub == "prepare-reads" {
+            return main_prepare_reads(args.view_of())
         }
-        rc
+        std.sys.Stdio.eprintln("usage: carmack-blood <extract-barcodes|extract-umis|assign-targets|prepare-reads> ...")
+        2u8
     }
 }
