@@ -111,7 +111,7 @@ export CARMACK_NATIVE_BIN="$PWD/carmack/native/blood/carmack-blood"
 (cd carmack/native/blood && blood check && blood lint && blood test && blood build --opt 3 -o "$CARMACK_NATIVE_BIN")
 python -m pytest tests/test_native_backend.py
 python -m pytest tests/test_golden_outputs.py -k golden
-CARMACK_NATIVE_BIN=0 python -m pytest
+CARMACK_NATIVE_BIN=0 CARMACK_NATIVE_UMI_BIN=0 python -m pytest
 ```
 
 The native path requires POSIX named pipes and uses the same compression tools as
@@ -120,4 +120,18 @@ The native program processes bounded batches in order and returns the read count
 the extraction statistics. For gzip and plain files, construction checks only the first
 record for emptiness. Explicitly reading the total or requesting the Python batch size
 before extraction can still require a full pass. LZ4 retains the initial count.
-UMI extraction, target assignment and read preparation still run in Python.
+Target assignment and read preparation still run in Python.
+
+### UMI extraction
+
+The container also sets `CARMACK_NATIVE_UMI_BIN` to the same binary. Use
+`CARMACK_NATIVE_UMI_BIN=0` to force Python for this stage independently. To test a local
+build, set `CARMACK_NATIVE_UMI_BIN="$CARMACK_NATIVE_BIN"` when running
+`python -m pytest tests/test_umi_extractor.py`. The fast path streams gzip input through
+the configured compressor, which should be pigz for performance measurements.
+
+Python validates the initial header, supplies the resolved layout and writes the reports.
+The native path handles canonical headers. If input needs the general parser, for example
+when a tag is repeated or the UMI is already annotated, the staged output is discarded and
+Python processes the file from the beginning. Empty, plain and LZ4 inputs use Python.
+An I/O failure stops the command.

@@ -25,7 +25,12 @@ gates on it, but it is the one place a wrong offset -- or a library that is not
 this chemistry -- shows up, as mass in the zero bin.
 """
 
+import gzip
+import json
 import logging
+import os
+import subprocess
+import tempfile
 from collections import Counter
 from itertools import chain
 from pathlib import Path
@@ -34,7 +39,7 @@ from carmack.chemistry.annotation import format_span, parse_span
 from carmack.chemistry.chemistry_factory import ChemistryFactory
 from carmack.chemistry.read_component import ReadComponentType
 from carmack.io.fastq_file import FastqFile
-from carmack.io.gzip_file import GzipFile
+from carmack.io.gzip_file import GzipFile, resolve_gzip_write_command
 from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
 from carmack.umi.umi_reporting import UmiExtractionStats
@@ -120,6 +125,67 @@ class UmiExtractor:
                 "been produced with a different chemistry."
             )
 
+    def _native_stats(self, destination: Path) -> UmiExtractionStats | None:
+        """Stream canonical gzip input. Leave other header forms to ReadAnnotation."""
+        binary = os.environ.get("CARMACK_NATIVE_UMI_BIN")
+        if not binary or binary == "0" or self.fastq.compressor != "gzip" or self.umi_offset < 0:
+            return None
+        with gzip.open(self.fastq.filename, "rb") as source:
+            header = source.readline()
+            if not header or not all(source.readline() for _ in range(3)):
+                return None
+        self.validate_header(ReadAnnotation.parse(header.strip()[1:].decode()))
+        layout = {
+            "anchor": self.anchor_pos_key,
+            "name": self.umi_name,
+            "pos": self.umi_pos_key,
+            "offset": self.umi_offset,
+            "length": self.umi_length,
+            "base": ord(self.anchor_base) if self.anchor_base else 0,
+        }
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            spec = Path(tmp) / "layout.json"
+            summary = Path(tmp) / "summary.json"
+            staged = Path(tmp) / "reads.gz"
+            spec.write_text(json.dumps(layout))
+            with (
+                open(self.fastq.filename, "rb") as source,
+                staged.open("wb") as output,
+                subprocess.Popen(["gzip", "-dc"], stdin=source, stdout=subprocess.PIPE) as reader,
+                subprocess.Popen(
+                    resolve_gzip_write_command(), stdin=subprocess.PIPE, stdout=output
+                ) as writer,
+            ):
+                result = subprocess.run(
+                    [str(Path(binary).resolve()), "extract-umis", str(spec), str(summary)],
+                    stdin=reader.stdout,
+                    stdout=writer.stdin,
+                    check=False,
+                )
+            # Status 4 is reserved for inputs requiring Python's general parser.
+            # The reader may see a broken pipe when the fast path stops early.
+            if result.returncode == 4 and not writer.returncode:
+                log.info("Reprocessing noncanonical FASTQ with Python annotation parser")
+                return None
+            result.check_returncode()
+            if reader.returncode or writer.returncode:
+                raise RuntimeError("Compression or decompression failed during UMI extraction")
+            total, missing, short, *runs = json.loads(summary.read_text())
+            accepted = total - missing - short
+            if accepted < 0 or (self.anchor_base and sum(runs) != accepted):
+                raise ValueError("Inconsistent UMI extraction counts")
+            stats = UmiExtractionStats(
+                total_reads=total,
+                accepted=accepted,
+                missing_left_anchor=missing,
+                truncated=short,
+                umi_length=self.umi_length,
+                homopolymer_base=self.anchor_base,
+                homopolymer_run_counts={i: n for i, n in enumerate(runs) if n},
+            )
+            staged.replace(destination)
+            return stats
+
     def extract_umis(self, output_dir: str = ".", prefix: str | None = None) -> UmiExtractionStats:
         """Stream the reads, annotate the extracted UMI and write the output files.
 
@@ -142,6 +208,29 @@ class UmiExtractor:
         umi_fastq_path = output_path / f"{prefix}.r1_umi.fastq.gz"
         umi_stats_path = output_path / f"{prefix}.umi_stats.txt"
 
+        stats = self._native_stats(umi_fastq_path)
+        if stats is None:
+            stats = self._python_stats(umi_fastq_path)
+
+        with umi_stats_path.open("w") as report_file:
+            report_file.write(stats.get_report())
+
+        # The anchor-run payload is None for a chemistry with no homopolymer neighbour
+        # to measure, and the writer skips it rather than emitting an empty chart.
+        write_mqc_payloads(
+            output_path,
+            prefix,
+            [
+                stats.to_mqc_general_stats(prefix),
+                stats.to_mqc_breakdown(prefix),
+                stats.to_mqc_anchor_run(prefix),
+            ],
+        )
+
+        log.info(f"Extracted UMIs for {stats.accepted}/{stats.total_reads} reads")
+        return stats
+
+    def _python_stats(self, umi_fastq_path: Path) -> UmiExtractionStats:
         total = 0
         accepted = 0
         missing_left_anchor = 0
@@ -189,7 +278,7 @@ class UmiExtractor:
                     # recomputes from the chemistry rather than reading back.
                     run_counts[homopolymer_run_length(seq, umi_end, self.anchor_base)] += 1
 
-        stats = UmiExtractionStats(
+        return UmiExtractionStats(
             total_reads=total,
             accepted=accepted,
             missing_left_anchor=missing_left_anchor,
@@ -198,21 +287,3 @@ class UmiExtractor:
             homopolymer_base=self.anchor_base,
             homopolymer_run_counts=dict(run_counts),
         )
-
-        with umi_stats_path.open("w") as report_file:
-            report_file.write(stats.get_report())
-
-        # The anchor-run payload is None for a chemistry with no homopolymer neighbour
-        # to measure, and the writer skips it rather than emitting an empty chart.
-        write_mqc_payloads(
-            output_path,
-            prefix,
-            [
-                stats.to_mqc_general_stats(prefix),
-                stats.to_mqc_breakdown(prefix),
-                stats.to_mqc_anchor_run(prefix),
-            ],
-        )
-
-        log.info(f"Extracted UMIs for {accepted}/{total} reads")
-        return stats
