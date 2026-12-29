@@ -1,0 +1,65 @@
+namespace carmack_blood.core_tests
+
+test "bounded_edit_distance exact and wildcard" {
+    assert carmack_blood.distance.bounded_edit_distance(b"ACGTACGT", b"ACGTACGT", 1u64) == 0u64
+    assert carmack_blood.distance.bounded_edit_distance(b"ACGTACGT", b"ACGTACGA", 1u64) == 1u64
+    assert carmack_blood.distance.bounded_edit_distance(b"ACGTACGT", b"ACGTAAGT", 0u64) == 1u64
+    assert carmack_blood.distance.bounded_edit_distance(b"ACGTACGT", b"ACNTACGT", 0u64) == 0u64
+    assert carmack_blood.distance.bounded_edit_distance(b"ACGTCGT", b"ACGTACGT", 1u64) == 1u64
+    assert carmack_blood.distance.bounded_edit_distance(b"ACGTACGT", b"TCGTAAGT", 1u64) == 2u64
+    assert carmack_blood.distance.bounded_edit_distance(b"ACGTACGT", b"TCGTAAGT", 2u64) == 2u64
+}
+
+test "myers edit distance matches indel and sub" {
+    assert carmack_blood.distance.edit_distance_myers(b"ACGTACGTAG", b"ACGTACGTAG") == 0u64
+    assert carmack_blood.distance.edit_distance_myers(b"ACGTACGTAG", b"ACTTACGTAG") == 1u64
+    assert carmack_blood.distance.edit_distance_myers(b"ACGTACGTAG", b"ACGACGTAG") == 1u64
+    assert carmack_blood.distance.edit_distance_myers(b"ACGTACGTAG", b"TCGTACGTAA") == 2u64
+}
+
+test "sw_local_align matches biopython affine scores" {
+    let r0 = carmack_blood.matchers.sw_local_align(b"ACGTACGT", b"ACGTACGT", 12i64)
+    assert r0.ok && r0.score_x2 == 16i64 && r0.span_start == 0u64
+    let r1 = carmack_blood.matchers.sw_local_align(b"ACGTTACGT", b"ACGTACGT", 12i64)
+    assert r1.ok && r1.score_x2 == 15i64 && r1.span_start == 0u64
+    let r2 = carmack_blood.matchers.sw_local_align(b"ACGTTTACGT", b"ACGTACGT", 12i64)
+    assert r2.ok && r2.score_x2 == 14i64 && r2.span_start == 0u64
+}
+
+test "edit_distance symmetry property" (seed: u64, mut t: std.Tape) {
+    let alphabet: [u8; 5] = [65u8, 67u8, 71u8, 84u8, 78u8]
+    let l1 = t.pick(12u64) + 1u64
+    let l2 = t.pick(12u64) + 1u64
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    for _ in 0..l1 { a.push(alphabet[t.pick(5u64)]) }
+    for _ in 0..l2 { b.push(alphabet[t.pick(5u64)]) }
+    let d1 = carmack_blood.distance.edit_distance_myers(a.view_of(), b.view_of())
+    let d2 = carmack_blood.distance.edit_distance_myers(b.view_of(), a.view_of())
+    assert d1 == d2
+}
+
+test "best_window matches bounded_edit_distance property" (seed: u64, mut t: std.Tape) {
+    let alphabet: [u8; 5] = [65u8, 67u8, 71u8, 84u8, 78u8]
+    let r: Vec<u8> = []
+    let e: Vec<u8> = []
+    for _ in 0..24u64 { r.push(alphabet[t.pick(5u64)]) }
+    for _ in 0..10u64 { e.push(alphabet[t.pick(5u64)]) }
+    let max_err = t.pick(3u64)
+    let bw = carmack_blood.distance.best_window(r.view_of(), e.view_of(), 7i64, max_err, 0u64)
+    if bw.is_valid {
+        let d = carmack_blood.distance.bounded_edit_distance(r.view_of()[bw.start..bw.end], e.view_of(), max_err)
+        assert d == bw.edit_dist
+        assert d <= max_err
+    } else {
+        assert !bw.is_valid
+    }
+}
+
+test "sw_local_align_fast matches sw_local_align" {
+    let s1 = b"TGTTAGAAGTCCTAGGAAAG"
+    let s2 = b"GACCTAAGGA"
+    let r1 = carmack_blood.matchers.sw_local_align(s1, s2, 12i64)
+    let r2 = carmack_blood.matchers.sw_local_align_fast(s1, s2, 12i64)
+    assert r1.ok == r2.ok && r1.score_x2 == r2.score_x2 && r1.span_start == r2.span_start
+}

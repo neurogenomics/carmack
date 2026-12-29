@@ -1,0 +1,1309 @@
+namespace carmack_blood.matchers
+
+pub const METHOD_NONE: u8 = 0u8
+pub const METHOD_EXACTMATCH: u8 = 1u8
+pub const METHOD_KMERMATCH: u8 = 2u8
+pub const METHOD_ALIGNMATCH: u8 = 3u8
+
+pub struct MatchAttempt {
+    method: u8
+    matched: bool
+    bc_idx: i64
+    has_idx: bool
+    start: u64
+    end: u64
+    has_ed: bool
+    edit_dist: u64
+    up_spacer: str
+    dn_spacer: str
+}
+
+priv fn empty_attempt(method: u8) -> MatchAttempt {
+    MatchAttempt {
+        method: method,
+        matched: false,
+        bc_idx: -1i64,
+        has_idx: false,
+        start: 0u64,
+        end: 0u64,
+        has_ed: false,
+        edit_dist: 0u64,
+        up_spacer: "",
+        dn_spacer: "",
+    }
+}
+
+pub struct BcMatchState {
+    terminal: bool
+    matched: bool
+    ambiguous: bool
+    last_method: u8
+    bc_idx: i64
+    has_idx: bool
+    start: u64
+    end: u64
+    has_ed: bool
+    edit_dist: u64
+    up_spacer: str
+    dn_spacer: str
+    n_attempts: u64
+}
+
+pub struct KmerHit {
+    bc_idx: u64
+    bc_kmer_pos: u64
+}
+
+pub struct KmerBucket {
+    hits: Vec<KmerHit>
+}
+
+pub struct KmerMatcher {
+    spec_idx: u64
+    has_start: bool
+    comp_start: u64
+    comp_len: u64
+    has_drift: bool
+    drift: u64
+    up_spacer: carmack_blood.spec.SpacerSpec
+    dn_spacer: carmack_blood.spec.SpacerSpec
+    k: u64
+    max_errors: u64
+    min_bc_len: u64
+    max_bc_len: u64
+    whitelist: Vec<Vec<u8>>
+    // Direct 256-entry CSR table for k==4 pure ACGT k-mers (zero hashing!)
+    use_csr4: bool
+    csr_offsets: [u64; 257]
+    csr_hits: Vec<KmerHit>
+    // Fallback map when k != 4 or non-ACGT barcode k-mer exists
+    index: Map<Vec<u8>, Vec<KmerHit>>
+}
+
+pub struct PigeonEntry {
+    bc_idx: u64
+    blk: Vec<u8>
+}
+
+pub struct AlignMatcher {
+    has_start: bool
+    comp_start: u64
+    comp_len: u64
+    has_drift: bool
+    drift: u64
+    up_spacer: carmack_blood.spec.SpacerSpec
+    dn_spacer: carmack_blood.spec.SpacerSpec
+    max_errors: u64
+    max_bc_len: u64
+    // Scores doubled (MATCH=2, MISMATCH=-2, GAP_OPEN=-1, GAP_EXTEND=-2) to stay exact integer
+    score_threshold_x2: i64
+    whitelist: Vec<Vec<u8>>
+    sanitised: Vec<Vec<u8>>
+    myers: Vec<carmack_blood.distance.MyersMasks>
+    is_indexed: Vec<bool>
+    unindexed_indices: Vec<u64>
+    // Pigeonhole tables grouped by block length
+    pigeon_lens: Vec<u64>
+    pigeon_tables: Vec<Map<Vec<u8>, Vec<u64>>>
+}
+
+@derive(Copy, Eq)
+pub struct PackedBcEntry {
+    code: u64
+    idx: u64
+}
+
+pub struct FixedMatcher {
+    has_start: bool
+    comp_start: u64
+    comp_len: u64
+    use_packed: bool
+    packed_wl: Vec<PackedBcEntry>
+    whitelist: Vec<Vec<u8>>
+    wl_map: Map<Vec<u8>, u64>
+}
+
+@inline
+priv fn pack_acgt_u64(seq: [u8]) -> Option<u64> {
+    if seq.len() > 32u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..seq.len() {
+        let c = carmack_blood.distance.base_code(seq[i])
+        if c >= 4u64 {
+            return .None
+        }
+        acc = (acc << 2u64) | c
+    }
+    .Some(acc)
+}
+
+@inline
+priv fn pack_kmer4(read: [u8], pos: u64) -> u64 {
+    let c0 = carmack_blood.distance.base_code(read[pos])
+    let c1 = carmack_blood.distance.base_code(read[pos + 1u64])
+    let c2 = carmack_blood.distance.base_code(read[pos + 2u64])
+    let c3 = carmack_blood.distance.base_code(read[pos + 3u64])
+    if (c0 | c1 | c2 | c3) >= 4u64 {
+        return 256u64
+    }
+    (c0 << 6u64) | (c1 << 4u64) | (c2 << 2u64) | c3
+}
+
+pub fn build_fixed_matcher(bc: carmack_blood.spec.BarcodeSpec) -> FixedMatcher {
+    let wl_map: Map<Vec<u8>, u64> = Map.new()
+    let packed_wl: Vec<PackedBcEntry> = []
+    let use_packed = bc.length <= 32u64
+    for i in 0..bc.whitelist.len() {
+        let w = bc.whitelist[i].view_of()
+        wl_map.insert(bc.whitelist[i].clone(), i)
+        if use_packed {
+            match pack_acgt_u64(w) {
+                .Some(code) => packed_wl.push(PackedBcEntry { code: code, idx: i }),
+                .None => { use_packed = false }
+            }
+        }
+    }
+    if use_packed {
+        packed_wl.sort_by { (a: PackedBcEntry, b: PackedBcEntry) -> Ordering =>
+            if a.code < b.code { .Less } else if a.code > b.code { .Greater } else { .Equal }
+        }
+    }
+    FixedMatcher {
+        has_start: bc.has_start,
+        comp_start: bc.start,
+        comp_len: bc.length,
+        use_packed: use_packed,
+        packed_wl: packed_wl,
+        whitelist: bc.whitelist.clone(),
+        wl_map: wl_map,
+    }
+}
+
+pub fn build_kmer_matcher_raw(
+    spec_idx: u64,
+    has_start: bool,
+    comp_start: u64,
+    comp_len: u64,
+    has_drift: bool,
+    drift: u64,
+    move up_spacer: carmack_blood.spec.SpacerSpec,
+    move dn_spacer: carmack_blood.spec.SpacerSpec,
+    move whitelist: Vec<Vec<u8>>,
+    k: u64,
+    max_errors: u64,
+) -> KmerMatcher {
+    let min_bc_len: u64 = if whitelist.len() > 0u64 { whitelist[0].len() } else { 0u64 }
+    let max_bc_len: u64 = 0u64
+    let index: Map<Vec<u8>, Vec<KmerHit>> = Map.new()
+    let use_csr4 = k == 4u64
+    let counts: [u64; 256] = [0u64; 256]
+    let total_hits: u64 = 0u64
+
+    for bi in 0..whitelist.len() {
+        let wl = whitelist[bi].view_of()
+        let blen = wl.len()
+        if blen < min_bc_len { min_bc_len = blen }
+        if blen > max_bc_len { max_bc_len = blen }
+        if blen >= k {
+            for pos in 0..=(blen - k) {
+                let key = wl[pos..(pos + k)].to_vec()
+                if use_csr4 {
+                    let code = pack_kmer4(wl, pos)
+                    if code < 256u64 {
+                        counts[code] += 1u64
+                        total_hits += 1u64
+                    } else {
+                        use_csr4 = false
+                    }
+                }
+                match index.get_view(key) {
+                    .Some(_) => {
+                        let existing = index.get(key) ?? []
+                        existing.push(KmerHit { bc_idx: bi, bc_kmer_pos: pos })
+                        index.insert(key, move existing)
+                    }
+                    .None => {
+                        let arr: Vec<KmerHit> = []
+                        arr.push(KmerHit { bc_idx: bi, bc_kmer_pos: pos })
+                        index.insert(move key, move arr)
+                    }
+                }
+            }
+        }
+    }
+
+    let csr_offsets: [u64; 257] = [0u64; 257]
+    let csr_hits: Vec<KmerHit> = []
+    if use_csr4 {
+        let running: u64 = 0u64
+        for c in 0..256 {
+            csr_offsets[c] = running
+            running += counts[c]
+        }
+        csr_offsets[256] = running
+        csr_hits = Vec.filled(total_hits, KmerHit { bc_idx: 0u64, bc_kmer_pos: 0u64 })
+        let cursor: [u64; 256] = [0u64; 256]
+        for c in 0..256 { cursor[c] = csr_offsets[c] }
+        for bi in 0..whitelist.len() {
+            let wl = whitelist[bi].view_of()
+            let blen = wl.len()
+            if blen >= 4u64 {
+                for pos in 0..=(blen - 4u64) {
+                    let code = pack_kmer4(wl, pos)
+                    let dst = cursor[code]
+                    csr_hits[dst] = KmerHit { bc_idx: bi, bc_kmer_pos: pos }
+                    cursor[code] = dst + 1u64
+                }
+            }
+        }
+    }
+
+    KmerMatcher {
+        spec_idx: spec_idx,
+        has_start: has_start,
+        comp_start: comp_start,
+        comp_len: comp_len,
+        has_drift: has_drift,
+        drift: drift,
+        up_spacer: up_spacer,
+        dn_spacer: dn_spacer,
+        k: k,
+        max_errors: max_errors,
+        min_bc_len: min_bc_len,
+        max_bc_len: max_bc_len,
+        whitelist: whitelist,
+        use_csr4: use_csr4,
+        csr_offsets: csr_offsets,
+        csr_hits: csr_hits,
+        index: index,
+    }
+}
+
+pub fn build_align_matcher(bc: carmack_blood.spec.BarcodeSpec, max_errors: u64) -> AlignMatcher {
+    let wl = bc.whitelist.clone()
+    let max_bc_len: u64 = 0u64
+    let sanitised: Vec<Vec<u8>> = []
+    let myers: Vec<carmack_blood.distance.MyersMasks> = []
+    let is_indexed: Vec<bool> = []
+    let unindexed_indices: Vec<u64> = []
+    let n_blocks = max_errors + 1u64
+    let pigeon_lens: Vec<u64> = []
+    let pigeon_tables: Vec<Map<Vec<u8>, Vec<u64>>> = []
+
+    for bi in 0..wl.len() {
+        let s = wl[bi].view_of()
+        let slen = s.len()
+        if slen > max_bc_len { max_bc_len = slen }
+        let san: Vec<u8> = Vec.with_capacity(slen)
+        for j in 0..slen {
+            let b = s[j]
+            if b == carmack_blood.distance.BASE_A
+                || b == carmack_blood.distance.BASE_C
+                || b == carmack_blood.distance.BASE_G
+                || b == carmack_blood.distance.BASE_T
+                || b == carmack_blood.distance.BASE_N
+            {
+                san.push(b)
+            } else {
+                san.push(carmack_blood.distance.BASE_N)
+            }
+        }
+        sanitised.push(move san)
+        myers.push(carmack_blood.distance.precompute_myers_masks(s))
+
+        if slen < n_blocks || !carmack_blood.distance.is_pure_acgt(s) {
+            is_indexed.push(false)
+            unindexed_indices.push(bi)
+        } else {
+            is_indexed.push(true)
+            let base_blk = slen / n_blocks
+            let rem = slen % n_blocks
+            let pos: u64 = 0u64
+            for bidx in 0..n_blocks {
+                let extra: u64 = if bidx >= n_blocks - rem { 1u64 } else { 0u64 }
+                let blk_len = base_blk + extra
+                let blk = s[pos..(pos + blk_len)].to_vec()
+                pos += blk_len
+
+                let ti: i64 = -1i64
+                for li in 0..pigeon_lens.len() {
+                    if pigeon_lens[li] == blk_len {
+                        ti = li.to_i64()
+                        break
+                    }
+                }
+                if ti < 0i64 {
+                    ti = pigeon_lens.len().to_i64()
+                    pigeon_lens.push(blk_len)
+                    pigeon_tables.push(Map.new())
+                }
+                let t_u = ti.to_u64()
+                let hits = pigeon_tables[t_u].get(blk) ?? []
+                hits.push(bi)
+                pigeon_tables[t_u].insert(move blk, move hits)
+            }
+        }
+    }
+
+    // MATCH=1.0, MISMATCH=-1.0, GAP_OPEN=-0.5, GAP_EXTEND=-1.0 => doubled: 2, -2, -1, -2
+    // max_penalty_per_error = max(2 - (-2), 2 + 1, 1) = 4 (i.e. 2.0)
+    let threshold_x2: i64 = bc.length.to_i64() * 2i64 - max_errors.to_i64() * 4i64
+
+    AlignMatcher {
+        has_start: bc.has_start,
+        comp_start: bc.start,
+        comp_len: bc.length,
+        has_drift: bc.has_drift,
+        drift: bc.drift_tolerance,
+        up_spacer: bc.up_spacer.clone(),
+        dn_spacer: bc.dn_spacer.clone(),
+        max_errors: max_errors,
+        max_bc_len: max_bc_len,
+        score_threshold_x2: threshold_x2,
+        whitelist: wl,
+        sanitised: sanitised,
+        myers: myers,
+        is_indexed: is_indexed,
+        unindexed_indices: unindexed_indices,
+        pigeon_lens: pigeon_lens,
+        pigeon_tables: pigeon_tables,
+    }
+}
+
+priv fn clamp_u64(v: i64, hi: u64) -> u64 {
+    if v <= 0i64 { return 0u64 }
+    let u = v.to_u64()
+    if u >= hi { hi } else { u }
+}
+
+priv fn component_window(
+    rlen: u64,
+    has_start: bool,
+    comp_start: u64,
+    comp_len: u64,
+    has_drift: bool,
+    drift: u64,
+    max_errors: u64,
+) -> (u64, u64) {
+    if !has_start || !has_drift {
+        return (0u64, rlen)
+    }
+    let tol = (drift + max_errors).to_i64()
+    let es = comp_start.to_i64()
+    let lo = clamp_u64(es - tol, rlen)
+    let hi = clamp_u64(es + comp_len.to_i64() + tol, rlen)
+    (lo, hi)
+}
+
+priv fn requires_spacer_evidence(
+    start: u64,
+    has_start: bool,
+    comp_start: u64,
+    has_drift: bool,
+    drift: u64,
+    max_errors: u64,
+) -> bool {
+    if !has_start || !has_drift {
+        return false
+    }
+    let dist = if start >= comp_start { start - comp_start } else { comp_start - start }
+    let thresh = if drift >= max_errors { drift } else { max_errors }
+    dist > thresh
+}
+
+priv fn check_spacer_match(read: [u8], sp: carmack_blood.spec.SpacerSpec, start: u64, end: u64, is_up: bool) -> str {
+    if !sp.active {
+        return ""
+    }
+    let slen = sp.sequence.len()
+    if is_up {
+        if start < slen {
+            return ""
+        }
+        if carmack_blood.distance.bytes_eq(read[(start - slen)..start], sp.sequence.view_of()) {
+            return sp.name.clone()
+        }
+    } else {
+        if read.len() - end < slen {
+            return ""
+        }
+        if carmack_blood.distance.bytes_eq(read[end..(end + slen)], sp.sequence.view_of()) {
+            return sp.name.clone()
+        }
+    }
+    ""
+}
+
+pub fn match_fixed(m: FixedMatcher, read: [u8]) -> MatchAttempt {
+    let start = m.comp_start
+    let end = start + m.comp_len
+    let res = empty_attempt(METHOD_EXACTMATCH)
+    if read.len() < end {
+        return res
+    }
+    if m.use_packed {
+        let code: u64 = 0u64
+        let pure = true
+        for p in start..end {
+            let c = carmack_blood.distance.base_code(read[p])
+            if c >= 4u64 {
+                pure = false
+                break
+            }
+            code = (code << 2u64) | c
+        }
+        if !pure {
+            return res
+        }
+        // Binary search sorted 2-bit packed whitelist (~7 comparisons for 96 entries)
+        let lo: u64 = 0u64
+        let hi: u64 = m.packed_wl.len()
+        while lo < hi {
+            let mid = (lo + hi) >> 1u64
+            let entry = m.packed_wl[mid]
+            if entry.code < code {
+                lo = mid + 1u64
+            } else if entry.code > code {
+                hi = mid
+            } else {
+                res.matched = true
+                res.bc_idx = entry.idx.to_i64()
+                res.has_idx = true
+                res.start = start
+                res.end = end
+                return res
+            }
+        }
+        return res
+    }
+    let slice = read[start..end]
+    if m.wl_map.index_of_slice_opt(slice) is .Some(idx) {
+        res.matched = true
+        res.bc_idx = idx.to_i64()
+        res.has_idx = true
+        res.start = start
+        res.end = end
+    }
+    res
+}
+
+@derive(Copy, Eq)
+struct VerifiedCand {
+    bc_idx: u64
+    start: u64
+    end: u64
+    edit_dist: u64
+}
+
+// Reusable per-worker scratch buffers — zero heap allocations on hot path after warmup.
+pub struct MatcherScratch {
+    seeds_seen: Vec<u64>
+    verified_seen: Vec<u64>
+    kmer_cands: Vec<VerifiedCand>
+    kmer_best: Vec<VerifiedCand>
+    val_cands: Vec<VerifiedCand>
+    val_ups: Vec<str>
+    val_dns: Vec<str>
+    san_win: Vec<u8>
+    seeded_gen: Vec<u32>
+    gen: u32
+    cand_indices: Vec<u64>
+    align_cands: Vec<AlignCand>
+    align_best: Vec<AlignCand>
+    align_val: Vec<AlignCand>
+    // Note: stack arrays [i64; 65] handle all patterns <= 64bp; sw_local_align handles > 64bp.
+}
+
+pub fn new_matcher_scratch() -> MatcherScratch {
+    MatcherScratch {
+        seeds_seen: Vec.with_capacity(64u64),
+        verified_seen: Vec.with_capacity(64u64),
+        kmer_cands: Vec.with_capacity(32u64),
+        kmer_best: Vec.with_capacity(16u64),
+        val_cands: Vec.with_capacity(16u64),
+        val_ups: Vec.with_capacity(16u64),
+        val_dns: Vec.with_capacity(16u64),
+        san_win: Vec.with_capacity(128u64),
+        seeded_gen: Vec.filled(256u64, 0u32),
+        gen: 1u32,
+        cand_indices: Vec.with_capacity(128u64),
+        align_cands: Vec.with_capacity(32u64),
+        align_best: Vec.with_capacity(16u64),
+        align_val: Vec.with_capacity(16u64),
+    }
+}
+
+pub fn match_kmer_into(
+    m: KmerMatcher,
+    read: [u8],
+    start_idx: u64,
+    mut sc: MatcherScratch,
+    mut out: Vec<MatchAttempt>,
+) {
+    out.clear()
+    let rlen = read.len()
+    if rlen < m.k {
+        out.push(empty_attempt(METHOD_KMERMATCH))
+        return
+    }
+    let (win_lo, win_hi) = component_window(
+        rlen, m.has_start, m.comp_start, m.comp_len, m.has_drift, m.drift, m.max_errors
+    )
+    if m.index.len() == 0u64 || win_lo >= win_hi {
+        out.push(empty_attempt(METHOD_KMERMATCH))
+        return
+    }
+
+    let k = m.k
+    let max_err = m.max_errors
+    let read_max_kmer = rlen - k
+    let min_possible_win: u64 = if m.min_bc_len > max_err { m.min_bc_len - max_err } else { 1u64 }
+    let extra_k: u64 = if m.max_bc_len > k { m.max_bc_len - k } else { 0u64 }
+    let scan_start_i = win_lo.to_i64() - (2u64 * max_err).to_i64()
+    if scan_start_i < start_idx.to_i64() { scan_start_i = start_idx.to_i64() }
+    let scan_start = if scan_start_i > 0i64 { scan_start_i.to_u64() } else { 0u64 }
+    let scan_end_calc = win_hi + max_err + extra_k
+    let scan_end: u64 = if scan_end_calc > min_possible_win { scan_end_calc - min_possible_win } else { 0u64 }
+    if scan_end > read_max_kmer { scan_end = read_max_kmer }
+
+    sc.kmer_cands.clear()
+    sc.seeds_seen.clear()
+    sc.verified_seen.clear()
+
+    if scan_start <= scan_end {
+        if m.use_csr4 {
+            for i in scan_start..=scan_end {
+                let code = pack_kmer4(read, i)
+                if code >= 256u64 { continue }
+                let h_lo = m.csr_offsets[code]
+                let h_hi = m.csr_offsets[code + 1u64]
+                if h_lo == h_hi { continue }
+                for hi in h_lo..h_hi {
+                    let hit = m.csr_hits[hi]
+                    let bi = hit.bc_idx
+                    let bc_kpos = hit.bc_kmer_pos
+                    let expected_start = i.to_i64() - bc_kpos.to_i64()
+                    let bc_slice = m.whitelist[bi].view_of()
+                    let bc_len = bc_slice.len()
+                    let min_win_bc: u64 = if bc_len > max_err { bc_len - max_err } else { 1u64 }
+                    let lo_bound = win_lo.to_i64() + min_win_bc.to_i64() - bc_len.to_i64() - max_err.to_i64()
+                    let hi_bound = win_hi.to_i64() + max_err.to_i64() - min_win_bc.to_i64()
+                    if expected_start < lo_bound || expected_start > hi_bound {
+                        continue
+                    }
+                    let skey = (bi << 20u64) | ((expected_start + 1024i64).to_u64() & 1048575u64)
+                    let seen = false
+                    for si in 0..sc.seeds_seen.len() {
+                        if sc.seeds_seen[si] == skey { seen = true; break }
+                    }
+                    if seen { continue }
+                    sc.seeds_seen.push(skey)
+
+                    let bw = carmack_blood.distance.best_window(read, bc_slice, expected_start, max_err, 0u64)
+                    if !bw.is_valid || bw.start < win_lo || bw.end > win_hi {
+                        continue
+                    }
+                    let vkey = (bi << 32u64) | (bw.start << 16u64) | bw.end
+                    let vseen = false
+                    for vi in 0..sc.verified_seen.len() {
+                        if sc.verified_seen[vi] == vkey { vseen = true; break }
+                    }
+                    if !vseen {
+                        sc.verified_seen.push(vkey)
+                        sc.kmer_cands.push(VerifiedCand {
+                            bc_idx: bi,
+                            start: bw.start,
+                            end: bw.end,
+                            edit_dist: bw.edit_dist,
+                        })
+                    }
+                }
+            }
+        } else {
+            for i in scan_start..=scan_end {
+                let kmer_slice = read[i..(i + k)]
+                if m.index.index_of_slice_opt(kmer_slice) is .Some(b_idx) {
+                    let hits = m.index.values_view()[b_idx].view_of()
+                    for hi in 0..hits.len() {
+                        let hit = hits[hi]
+                        let bi = hit.bc_idx
+                        let bc_kpos = hit.bc_kmer_pos
+                        let expected_start = i.to_i64() - bc_kpos.to_i64()
+                        let bc_slice = m.whitelist[bi].view_of()
+                        let bc_len = bc_slice.len()
+                        let min_win_bc: u64 = if bc_len > max_err { bc_len - max_err } else { 1u64 }
+                        let lo_bound = win_lo.to_i64() + min_win_bc.to_i64() - bc_len.to_i64() - max_err.to_i64()
+                        let hi_bound = win_hi.to_i64() + max_err.to_i64() - min_win_bc.to_i64()
+                        if expected_start < lo_bound || expected_start > hi_bound {
+                            continue
+                        }
+                        let skey = (bi << 20u64) | ((expected_start + 1024i64).to_u64() & 1048575u64)
+                        let seen = false
+                        for si in 0..sc.seeds_seen.len() {
+                            if sc.seeds_seen[si] == skey { seen = true; break }
+                        }
+                        if seen { continue }
+                        sc.seeds_seen.push(skey)
+
+                        let bw = carmack_blood.distance.best_window(read, bc_slice, expected_start, max_err, 0u64)
+                        if !bw.is_valid || bw.start < win_lo || bw.end > win_hi {
+                            continue
+                        }
+                        let vkey = (bi << 32u64) | (bw.start << 16u64) | bw.end
+                        let vseen = false
+                        for vi in 0..sc.verified_seen.len() {
+                            if sc.verified_seen[vi] == vkey { vseen = true; break }
+                        }
+                        if !vseen {
+                            sc.verified_seen.push(vkey)
+                            sc.kmer_cands.push(VerifiedCand {
+                                bc_idx: bi,
+                                start: bw.start,
+                                end: bw.end,
+                                edit_dist: bw.edit_dist,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if sc.kmer_cands.len() == 0u64 {
+        out.push(empty_attempt(METHOD_KMERMATCH))
+        return
+    }
+
+    let best_score = max_err + 1u64
+    for ci in 0..sc.kmer_cands.len() {
+        if sc.kmer_cands[ci].edit_dist < best_score {
+            best_score = sc.kmer_cands[ci].edit_dist
+        }
+    }
+    sc.kmer_best.clear()
+    for ci in 0..sc.kmer_cands.len() {
+        if sc.kmer_cands[ci].edit_dist == best_score {
+            sc.kmer_best.push(sc.kmer_cands[ci])
+        }
+    }
+    if sc.kmer_best.len() == 0u64 {
+        out.push(empty_attempt(METHOD_KMERMATCH))
+        return
+    }
+
+    if sc.kmer_best.len() == 1u64 {
+        let c = sc.kmer_best[0]
+        let up = ""
+        let dn = ""
+        if requires_spacer_evidence(c.start, m.has_start, m.comp_start, m.has_drift, m.drift, max_err) {
+            up = check_spacer_match(read, m.up_spacer, c.start, c.end, true)
+            dn = check_spacer_match(read, m.dn_spacer, c.start, c.end, false)
+            if up.len() == 0u64 && dn.len() == 0u64 {
+                out.push(empty_attempt(METHOD_KMERMATCH))
+                return
+            }
+        }
+        out.push(MatchAttempt {
+            method: METHOD_KMERMATCH,
+            matched: true,
+            bc_idx: c.bc_idx.to_i64(),
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: true,
+            edit_dist: c.edit_dist,
+            up_spacer: up,
+            dn_spacer: dn,
+        })
+        return
+    }
+
+    sc.val_cands.clear()
+    sc.val_ups.clear()
+    sc.val_dns.clear()
+    for bi in 0..sc.kmer_best.len() {
+        let c = sc.kmer_best[bi]
+        let up = check_spacer_match(read, m.up_spacer, c.start, c.end, true)
+        let dn = check_spacer_match(read, m.dn_spacer, c.start, c.end, false)
+        if up.len() > 0u64 || dn.len() > 0u64 {
+            sc.val_cands.push(c)
+            sc.val_ups.push(up)
+            sc.val_dns.push(dn)
+        }
+    }
+
+    if sc.val_cands.len() == 0u64 {
+        out.push(empty_attempt(METHOD_KMERMATCH))
+        return
+    }
+    if sc.val_cands.len() == 1u64 {
+        let c = sc.val_cands[0]
+        out.push(MatchAttempt {
+            method: METHOD_KMERMATCH,
+            matched: true,
+            bc_idx: c.bc_idx.to_i64(),
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: true,
+            edit_dist: c.edit_dist,
+            up_spacer: sc.val_ups[0].clone(),
+            dn_spacer: sc.val_dns[0].clone(),
+        })
+        return
+    }
+
+    let two_count: u64 = 0u64
+    let two_idx: u64 = 0u64
+    for vi in 0..sc.val_cands.len() {
+        if sc.val_ups[vi].len() > 0u64 && sc.val_dns[vi].len() > 0u64 {
+            two_count += 1u64
+            two_idx = vi
+        }
+    }
+    if two_count == 1u64 {
+        let c = sc.val_cands[two_idx]
+        out.push(MatchAttempt {
+            method: METHOD_KMERMATCH,
+            matched: true,
+            bc_idx: c.bc_idx.to_i64(),
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: true,
+            edit_dist: c.edit_dist,
+            up_spacer: sc.val_ups[two_idx].clone(),
+            dn_spacer: sc.val_dns[two_idx].clone(),
+        })
+        return
+    }
+
+    let first_bc = sc.val_cands[0].bc_idx
+    let all_same = true
+    for vi in 1..sc.val_cands.len() {
+        if sc.val_cands[vi].bc_idx != first_bc {
+            all_same = false
+            break
+        }
+    }
+    if all_same {
+        let best_i: u64 = 0u64
+        let best_blen = m.whitelist[first_bc].len()
+        let c0 = sc.val_cands[0]
+        let span0 = c0.end - c0.start
+        let best_ldiff = if span0 >= best_blen { span0 - best_blen } else { best_blen - span0 }
+        let best_st = c0.start
+        for vi in 1..sc.val_cands.len() {
+            let c = sc.val_cands[vi]
+            let sp = c.end - c.start
+            let ld = if sp >= best_blen { sp - best_blen } else { best_blen - sp }
+            if ld < best_ldiff || (ld == best_ldiff && c.start < best_st) {
+                best_i = vi
+                best_ldiff = ld
+                best_st = c.start
+            }
+        }
+        let cw = sc.val_cands[best_i]
+        out.push(MatchAttempt {
+            method: METHOD_KMERMATCH,
+            matched: true,
+            bc_idx: cw.bc_idx.to_i64(),
+            has_idx: true,
+            start: cw.start,
+            end: cw.end,
+            has_ed: true,
+            edit_dist: cw.edit_dist,
+            up_spacer: sc.val_ups[best_i].clone(),
+            dn_spacer: sc.val_dns[best_i].clone(),
+        })
+        return
+    }
+
+    for vi in 0..sc.val_cands.len() {
+        let c = sc.val_cands[vi]
+        out.push(MatchAttempt {
+            method: METHOD_KMERMATCH,
+            matched: false,
+            bc_idx: -1i64,
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: true,
+            edit_dist: c.edit_dist,
+            up_spacer: sc.val_ups[vi].clone(),
+            dn_spacer: sc.val_dns[vi].clone(),
+        })
+    }
+}
+
+pub fn match_kmer(m: KmerMatcher, read: [u8], start_idx: u64) -> Vec<MatchAttempt> {
+    let sc = new_matcher_scratch()
+    let out: Vec<MatchAttempt> = []
+    match_kmer_into(m, read, start_idx, mut sc, mut out)
+    out
+}
+
+priv fn sanitise_into(seq: [u8], mut out: Vec<u8>) {
+    out.clear()
+    for i in 0..seq.len() {
+        let b = seq[i]
+        if b == carmack_blood.distance.BASE_A
+            || b == carmack_blood.distance.BASE_C
+            || b == carmack_blood.distance.BASE_G
+            || b == carmack_blood.distance.BASE_T
+            || b == carmack_blood.distance.BASE_N
+        {
+            out.push(b)
+        } else {
+            out.push(carmack_blood.distance.BASE_N)
+        }
+    }
+}
+
+pub struct SwResult {
+    ok: bool
+    score_x2: i64
+    span_start: u64
+}
+
+// Local Smith-Waterman Gotoh affine-gap aligner matching BioPython PairwiseAligner:
+//   mode="local", match=+1.0 (2), mismatch=-1.0 (-2), open_gap=-0.5 (-1), extend_gap=-1.0 (-2), N=wildcard (+1.0)
+// Strict 3-state Gotoh (M, D, I): D/I open only from M, M transitions from max(0, M, D, I).
+// Zero-allocation fast path using fixed stack arrays when pattern len <= 64.
+pub fn sw_local_align_fast(s1: [u8], s2: [u8], threshold_x2: i64) -> SwResult {
+    let m = s1.len()
+    let n = s2.len()
+    if m == 0u64 || n == 0u64 {
+        return SwResult { ok: false, score_x2: 0i64, span_start: 0u64 }
+    }
+    if n > 64u64 {
+        return sw_local_align(s1, s2, threshold_x2)
+    }
+    let neg_inf: i64 = -1000000i64
+    let cols = n + 1u64
+
+    let m_prev: [i64; 65] = [0i64; 65]
+    let m_curr: [i64; 65] = [0i64; 65]
+    let d_prev: [i64; 65] = [neg_inf; 65]
+    let d_curr: [i64; 65] = [neg_inf; 65]
+    let i_prev: [i64; 65] = [neg_inf; 65]
+    let i_curr: [i64; 65] = [neg_inf; 65]
+    let ms_prev: [u64; 65] = [0u64; 65]
+    let ms_curr: [u64; 65] = [0u64; 65]
+    let ds_prev: [u64; 65] = [0u64; 65]
+    let ds_curr: [u64; 65] = [0u64; 65]
+    let is_prev: [u64; 65] = [0u64; 65]
+    let is_curr: [u64; 65] = [0u64; 65]
+
+    let best_score: i64 = 0i64
+    let best_start: u64 = 0u64
+
+    for i in 1..=m {
+        let c1 = s1[i - 1u64]
+        let c1_n = c1 == carmack_blood.distance.BASE_N
+        m_curr[0] = 0i64
+        d_curr[0] = neg_inf
+        i_curr[0] = neg_inf
+        ms_curr[0] = i
+        ds_curr[0] = i
+        is_curr[0] = i
+
+        for j in 1..=n {
+            let c2 = s2[j - 1u64]
+            let sub: i64 = if c1 == c2 || c1_n || c2 == carmack_blood.distance.BASE_N {
+                2i64
+            } else {
+                -2i64
+            }
+
+            let d_open = m_prev[j] - 1i64
+            let d_ext = d_prev[j] - 2i64
+            let d_val = if d_open >= d_ext { d_open } else { d_ext }
+            let d_st = if d_open >= d_ext { ms_prev[j] } else { ds_prev[j] }
+            if d_val <= 0i64 { d_val = neg_inf }
+            d_curr[j] = d_val
+            ds_curr[j] = d_st
+
+            let i_open = m_curr[j - 1u64] - 1i64
+            let i_ext = i_curr[j - 1u64] - 2i64
+            let i_val = if i_open >= i_ext { i_open } else { i_ext }
+            let i_st = if i_open >= i_ext { ms_curr[j - 1u64] } else { is_curr[j - 1u64] }
+            if i_val <= 0i64 { i_val = neg_inf }
+            i_curr[j] = i_val
+            is_curr[j] = i_st
+
+            let p_val = m_prev[j - 1u64]
+            let p_st = ms_prev[j - 1u64]
+            if d_prev[j - 1u64] > p_val {
+                p_val = d_prev[j - 1u64]
+                p_st = ds_prev[j - 1u64]
+            }
+            if i_prev[j - 1u64] > p_val {
+                p_val = i_prev[j - 1u64]
+                p_st = is_prev[j - 1u64]
+            }
+            let m_raw = p_val + sub
+            let m_st = if p_val > 0i64 { p_st } else { i - 1u64 }
+            if m_raw <= 0i64 {
+                m_raw = 0i64
+                m_st = i
+            }
+            m_curr[j] = m_raw
+            ms_curr[j] = m_st
+
+            if m_raw > best_score {
+                best_score = m_raw
+                best_start = m_st
+            }
+        }
+
+        for j in 0..cols {
+            m_prev[j] = m_curr[j]
+            d_prev[j] = d_curr[j]
+            i_prev[j] = i_curr[j]
+            ms_prev[j] = ms_curr[j]
+            ds_prev[j] = ds_curr[j]
+            is_prev[j] = is_curr[j]
+        }
+    }
+
+    if best_score >= threshold_x2 {
+        SwResult { ok: true, score_x2: best_score, span_start: best_start }
+    } else {
+        SwResult { ok: false, score_x2: best_score, span_start: 0u64 }
+    }
+}
+
+pub fn sw_local_align(s1: [u8], s2: [u8], threshold_x2: i64) -> SwResult {
+    let m = s1.len()
+    let n = s2.len()
+    if m == 0u64 || n == 0u64 {
+        return SwResult { ok: false, score_x2: 0i64, span_start: 0u64 }
+    }
+    let neg_inf: i64 = -1000000i64
+    let cols = n + 1u64
+
+    let m_prev: Vec<i64> = Vec.filled(cols, 0i64)
+    let m_curr: Vec<i64> = Vec.filled(cols, 0i64)
+    let d_prev: Vec<i64> = Vec.filled(cols, neg_inf)
+    let d_curr: Vec<i64> = Vec.filled(cols, neg_inf)
+    let i_prev: Vec<i64> = Vec.filled(cols, neg_inf)
+    let i_curr: Vec<i64> = Vec.filled(cols, neg_inf)
+    let ms_prev: Vec<u64> = Vec.filled(cols, 0u64)
+    let ms_curr: Vec<u64> = Vec.filled(cols, 0u64)
+    let ds_prev: Vec<u64> = Vec.filled(cols, 0u64)
+    let ds_curr: Vec<u64> = Vec.filled(cols, 0u64)
+    let is_prev: Vec<u64> = Vec.filled(cols, 0u64)
+    let is_curr: Vec<u64> = Vec.filled(cols, 0u64)
+
+    let best_score: i64 = 0i64
+    let best_start: u64 = 0u64
+
+    for i in 1..=m {
+        let c1 = s1[i - 1u64]
+        m_curr[0] = 0i64
+        d_curr[0] = neg_inf
+        i_curr[0] = neg_inf
+        ms_curr[0] = i
+        ds_curr[0] = i
+        is_curr[0] = i
+
+        for j in 1..=n {
+            let c2 = s2[j - 1u64]
+            let sub: i64 = if c1 == c2 || c1 == carmack_blood.distance.BASE_N || c2 == carmack_blood.distance.BASE_N {
+                2i64
+            } else {
+                -2i64
+            }
+
+            let d_open = m_prev[j] - 1i64
+            let d_ext = d_prev[j] - 2i64
+            let d_val = if d_open >= d_ext { d_open } else { d_ext }
+            let d_st = if d_open >= d_ext { ms_prev[j] } else { ds_prev[j] }
+            if d_val <= 0i64 { d_val = neg_inf }
+            d_curr[j] = d_val
+            ds_curr[j] = d_st
+
+            let i_open = m_curr[j - 1u64] - 1i64
+            let i_ext = i_curr[j - 1u64] - 2i64
+            let i_val = if i_open >= i_ext { i_open } else { i_ext }
+            let i_st = if i_open >= i_ext { ms_curr[j - 1u64] } else { is_curr[j - 1u64] }
+            if i_val <= 0i64 { i_val = neg_inf }
+            i_curr[j] = i_val
+            is_curr[j] = i_st
+
+            let p_val = m_prev[j - 1u64]
+            let p_st = ms_prev[j - 1u64]
+            if d_prev[j - 1u64] > p_val {
+                p_val = d_prev[j - 1u64]
+                p_st = ds_prev[j - 1u64]
+            }
+            if i_prev[j - 1u64] > p_val {
+                p_val = i_prev[j - 1u64]
+                p_st = is_prev[j - 1u64]
+            }
+            let m_raw = p_val + sub
+            let m_st = if p_val > 0i64 { p_st } else { i - 1u64 }
+            if m_raw <= 0i64 {
+                m_raw = 0i64
+                m_st = i
+            }
+            m_curr[j] = m_raw
+            ms_curr[j] = m_st
+
+            if m_raw > best_score {
+                best_score = m_raw
+                best_start = m_st
+            }
+        }
+
+        for j in 0..cols {
+            m_prev[j] = m_curr[j]
+            d_prev[j] = d_curr[j]
+            i_prev[j] = i_curr[j]
+            ms_prev[j] = ms_curr[j]
+            ds_prev[j] = ds_curr[j]
+            is_prev[j] = is_curr[j]
+        }
+    }
+
+    if best_score >= threshold_x2 {
+        SwResult { ok: true, score_x2: best_score, span_start: best_start }
+    } else {
+        SwResult { ok: false, score_x2: best_score, span_start: 0u64 }
+    }
+}
+
+struct AlignCand {
+    bc_idx: u64
+    start: u64
+    end: u64
+    edit_dist: u64
+    up_spacer: str
+    dn_spacer: str
+}
+
+pub fn match_align_into(
+    m: AlignMatcher,
+    read: [u8],
+    start_idx: u64,
+    mut sc: MatcherScratch,
+    mut out: Vec<MatchAttempt>,
+) {
+    out.clear()
+    let rlen = read.len()
+    let (cw_lo, hi) = component_window(
+        rlen, m.has_start, m.comp_start, m.comp_len, m.has_drift, m.drift, m.max_errors
+    )
+    let si_clamp = if start_idx < rlen { start_idx } else { rlen }
+    let lo = if cw_lo >= si_clamp { cw_lo } else { si_clamp }
+    if lo >= hi {
+        out.push(empty_attempt(METHOD_ALIGNMATCH))
+        return
+    }
+    let window = read[lo..hi]
+    sanitise_into(window, mut sc.san_win)
+
+    let ext_hi = hi + m.max_bc_len + 2u64 * m.max_errors
+    if ext_hi > rlen { ext_hi = rlen }
+    let ext_region = read[lo..ext_hi]
+    let use_filter = m.pigeon_lens.len() > 0u64 && carmack_blood.distance.is_pure_acgt(ext_region)
+
+    let wl_len = m.whitelist.len()
+    sc.cand_indices.clear()
+    if use_filter {
+        while sc.seeded_gen.len() < wl_len {
+            sc.seeded_gen.push(0u32)
+        }
+        sc.gen = sc.gen.wrapping_add(1u32)
+        if sc.gen == 0u32 {
+            for z in 0..sc.seeded_gen.len() { sc.seeded_gen[z] = 0u32 }
+            sc.gen = 1u32
+        }
+        let g = sc.gen
+        let ext_len = ext_region.len()
+        for li in 0..m.pigeon_lens.len() {
+            let blk_len = m.pigeon_lens[li]
+            if ext_len >= blk_len {
+                let tbl = m.pigeon_tables[li]
+                for pos in 0..=(ext_len - blk_len) {
+                    if tbl.index_of_slice_opt(ext_region[pos..(pos + blk_len)]) is .Some(ti) {
+                        let hits = tbl.values_view()[ti].view_of()
+                        for hi2 in 0..hits.len() {
+                            sc.seeded_gen[hits[hi2]] = g
+                        }
+                    }
+                }
+            }
+        }
+        for bi in 0..wl_len {
+            if !m.is_indexed[bi] {
+                sc.cand_indices.push(bi)
+            } else if sc.seeded_gen[bi] == g
+                && carmack_blood.distance.has_bounded_substring_match_myers(ext_region, m.myers[bi], m.max_errors)
+            {
+                sc.cand_indices.push(bi)
+            }
+        }
+    } else {
+        for bi in 0..wl_len {
+            sc.cand_indices.push(bi)
+        }
+    }
+
+    if sc.cand_indices.len() == 0u64 {
+        out.push(empty_attempt(METHOD_ALIGNMATCH))
+        return
+    }
+
+    sc.align_cands.clear()
+    for ci in 0..sc.cand_indices.len() {
+        let bi = sc.cand_indices[ci]
+        let sw = sw_local_align_fast(sc.san_win.view_of(), m.sanitised[bi].view_of(), m.score_threshold_x2)
+        if !sw.ok {
+            continue
+        }
+        let bw = carmack_blood.distance.best_window(
+            read,
+            m.whitelist[bi].view_of(),
+            (sw.span_start + lo).to_i64(),
+            m.max_errors,
+            lo,
+        )
+        if !bw.is_valid {
+            continue
+        }
+        let sp_len = bw.end - bw.start
+        let len_diff = if sp_len >= m.comp_len { sp_len - m.comp_len } else { m.comp_len - sp_len }
+        if len_diff > m.max_errors {
+            continue
+        }
+        sc.align_cands.push(AlignCand {
+            bc_idx: bi,
+            start: bw.start,
+            end: bw.end,
+            edit_dist: bw.edit_dist,
+            up_spacer: "",
+            dn_spacer: "",
+        })
+    }
+
+    if sc.align_cands.len() == 0u64 {
+        out.push(empty_attempt(METHOD_ALIGNMATCH))
+        return
+    }
+
+    let best_ed = m.max_errors + 1u64
+    for ci in 0..sc.align_cands.len() {
+        if sc.align_cands[ci].edit_dist < best_ed {
+            best_ed = sc.align_cands[ci].edit_dist
+        }
+    }
+    sc.align_best.clear()
+    for ci in 0..sc.align_cands.len() {
+        if sc.align_cands[ci].edit_dist == best_ed {
+            let c = sc.align_cands[ci].clone()
+            c.up_spacer = check_spacer_match(read, m.up_spacer, c.start, c.end, true)
+            c.dn_spacer = check_spacer_match(read, m.dn_spacer, c.start, c.end, false)
+            sc.align_best.push(move c)
+        }
+    }
+
+    if sc.align_best.len() == 1u64 {
+        let c = sc.align_best[0]
+        let has_sp = c.up_spacer.len() > 0u64 || c.dn_spacer.len() > 0u64
+        if !has_sp && requires_spacer_evidence(c.start, m.has_start, m.comp_start, m.has_drift, m.drift, m.max_errors) {
+            out.push(empty_attempt(METHOD_ALIGNMATCH))
+            return
+        }
+        out.push(MatchAttempt {
+            method: METHOD_ALIGNMATCH,
+            matched: true,
+            bc_idx: c.bc_idx.to_i64(),
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: true,
+            edit_dist: c.edit_dist,
+            up_spacer: c.up_spacer.clone(),
+            dn_spacer: c.dn_spacer.clone(),
+        })
+        return
+    }
+
+    sc.align_val.clear()
+    for bi in 0..sc.align_best.len() {
+        let c = sc.align_best[bi]
+        if c.up_spacer.len() > 0u64 || c.dn_spacer.len() > 0u64 {
+            sc.align_val.push(c.clone())
+        }
+    }
+    if sc.align_val.len() == 1u64 {
+        let c = sc.align_val[0]
+        out.push(MatchAttempt {
+            method: METHOD_ALIGNMATCH,
+            matched: true,
+            bc_idx: c.bc_idx.to_i64(),
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: true,
+            edit_dist: c.edit_dist,
+            up_spacer: c.up_spacer.clone(),
+            dn_spacer: c.dn_spacer.clone(),
+        })
+        return
+    }
+
+    let both_count: u64 = 0u64
+    let both_idx: u64 = 0u64
+    for vi in 0..sc.align_val.len() {
+        if sc.align_val[vi].up_spacer.len() > 0u64 && sc.align_val[vi].dn_spacer.len() > 0u64 {
+            both_count += 1u64
+            both_idx = vi
+        }
+    }
+    if sc.align_val.len() > 1u64 && both_count == 1u64 {
+        let c = sc.align_val[both_idx]
+        out.push(MatchAttempt {
+            method: METHOD_ALIGNMATCH,
+            matched: true,
+            bc_idx: c.bc_idx.to_i64(),
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: true,
+            edit_dist: c.edit_dist,
+            up_spacer: c.up_spacer.clone(),
+            dn_spacer: c.dn_spacer.clone(),
+        })
+        return
+    }
+
+    let use_val = sc.align_val.len() > 0u64
+    let n_src = if use_val { sc.align_val.len() } else { sc.align_best.len() }
+    for si in 0..n_src {
+        let c = if use_val { sc.align_val[si] } else { sc.align_best[si] }
+        out.push(MatchAttempt {
+            method: METHOD_ALIGNMATCH,
+            matched: false,
+            bc_idx: -1i64,
+            has_idx: true,
+            start: c.start,
+            end: c.end,
+            has_ed: false,
+            edit_dist: 0u64,
+            up_spacer: c.up_spacer.clone(),
+            dn_spacer: c.dn_spacer.clone(),
+        })
+    }
+}
+
+pub fn match_align(m: AlignMatcher, read: [u8], start_idx: u64) -> Vec<MatchAttempt> {
+    let sc = new_matcher_scratch()
+    let out: Vec<MatchAttempt> = []
+    match_align_into(m, read, start_idx, mut sc, mut out)
+    out
+}

@@ -1,0 +1,6 @@
+target/
+carmack-blood
+carmack-blood-*
+*.o
+*.profdata
+*.profraw

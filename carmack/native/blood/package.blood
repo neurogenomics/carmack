@@ -1,0 +1,5 @@
+Package {
+    name: "carmack_blood"
+    version: "0.1.0"
+    entry: "carmack_blood.main.main"
+}

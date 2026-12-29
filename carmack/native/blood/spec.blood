@@ -1,0 +1,225 @@
+namespace carmack_blood.spec
+
+pub struct SpacerSpec {
+    name: str
+    sequence: Vec<u8>
+    active: bool
+}
+
+pub struct BarcodeSpec {
+    name: str
+    has_start: bool
+    start: u64
+    length: u64
+    has_drift: bool
+    drift_tolerance: u64
+    prev_bc_idx: i64
+    up_spacer: SpacerSpec
+    dn_spacer: SpacerSpec
+    whitelist: Vec<Vec<u8>>
+}
+
+pub struct TgidxSpec {
+    enabled: bool
+    name: str
+    length: u64
+    max_errors: u64
+    anchor_base: u8
+    anchor_min_run: u64
+    anchor_bc_idx: i64
+    run_offset: i64
+    max_leading_anchor: u64
+    k: u64
+    whitelist: Vec<Vec<u8>>
+}
+
+pub struct ChemistrySpec {
+    name: str
+    max_errors_barcode: u64
+    max_errors_spacer: u64
+    max_errors_tgidx: u64
+    kmer_size: u64
+    barcodes: Vec<BarcodeSpec>
+    tgidx: TgidxSpec
+}
+
+priv struct RawComponent {
+    name: str
+    comp_type: str
+    sequence: Vec<u8>
+    verify: bool
+    prev_name: str
+    next_name: str
+}
+
+priv fn find_raw_comp(comps: Vec<RawComponent>, target: str) -> Option<u64> {
+    if target.len() == 0u64 {
+        return .None
+    }
+    for i in 0..comps.len() {
+        if comps[i].name == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn make_spacer_spec(comps: Vec<RawComponent>, name: str) -> SpacerSpec {
+    match find_raw_comp(comps, name) {
+        .Some(idx) => {
+            let c = comps[idx]
+            let is_spacer_type = c.comp_type == "PRIMER" || c.comp_type == "OTHER"
+            if is_spacer_type && c.verify && c.sequence.len() > 0u64 {
+                SpacerSpec {
+                    name: c.name.clone(),
+                    sequence: c.sequence.clone(),
+                    active: true,
+                }
+            } else {
+                SpacerSpec { name: "", sequence: [], active: false }
+            }
+        }
+        .None => SpacerSpec { name: "", sequence: [], active: false },
+    }
+}
+
+priv fn find_bc_idx(names: Vec<str>, target: str) -> i64 {
+    if target.len() == 0u64 {
+        return -1i64
+    }
+    for i in 0..names.len() {
+        if names[i] == target {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn load_spec_bytes(raw: [u8]) -> ChemistrySpec fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let name = root.field("name")?.as_str()?
+    let max_err_bc = root.field("max_errors_barcode")?.as_u64()?
+    let max_err_sp = root.field("max_errors_spacer")?.as_u64()?
+    let max_err_tg = root.field("max_errors_tgidx")?.as_u64()?
+    let kmer_size = root.field("kmer_size")?.as_u64()?
+
+    let comps: Vec<RawComponent> = []
+    let comp_cur = root.field("components")?
+    let mut_cc = comp_cur
+    while mut_cc.next_elem()? is .Some(elem) {
+        let seq_s = elem.str_or("sequence", "")?
+        comps.push(RawComponent {
+            name: elem.field("name")?.as_str()?,
+            comp_type: elem.field("type")?.as_str()?,
+            sequence: std.bytes.of_str(seq_s),
+            verify: elem.bool_or("verify", false)?,
+            prev_name: elem.str_or("prev_name", "")?,
+            next_name: elem.str_or("next_name", "")?,
+        })
+    }
+
+    let bc_names: Vec<str> = []
+    let barcodes: Vec<BarcodeSpec> = []
+    let bc_cur = root.field("barcodes")?
+    let mut_bc = bc_cur
+    while mut_bc.next_elem()? is .Some(elem) {
+        let bname = elem.field("name")?.as_str()?
+        let start_opt = elem.opt_u64("start")?
+        let has_start = start_opt.is_some()
+        let start_val = start_opt ?? 0u64
+        let length = elem.field("length")?.as_u64()?
+        let drift_opt = elem.opt_u64("drift_tolerance")?
+        let has_drift = drift_opt.is_some()
+        let drift_val = drift_opt ?? 0u64
+        let prev_bc_name = elem.str_or("prev_bc_name", "")?
+        let prev_bc_idx = find_bc_idx(bc_names, prev_bc_name)
+
+        let up_name = ""
+        let dn_name = ""
+        if find_raw_comp(comps, bname) is .Some(ci) {
+            up_name = comps[ci].prev_name.clone()
+            dn_name = comps[ci].next_name.clone()
+        }
+        let up_spacer = make_spacer_spec(comps, up_name)
+        let dn_spacer = make_spacer_spec(comps, dn_name)
+
+        let wl: Vec<Vec<u8>> = []
+        let wl_cur = elem.field("whitelist")?
+        let mut_wl = wl_cur
+        while mut_wl.next_elem()? is .Some(we) {
+            let ws = we.as_str()?
+            wl.push(std.bytes.of_str(ws))
+        }
+        // Sort whitelist for deterministic tie handling matching Python sorted(whitelist_set)
+        wl.sort()
+        bc_names.push(bname.clone())
+        barcodes.push(BarcodeSpec {
+            name: bname,
+            has_start: has_start,
+            start: start_val,
+            length: length,
+            has_drift: has_drift,
+            drift_tolerance: drift_val,
+            prev_bc_idx: prev_bc_idx,
+            up_spacer: up_spacer,
+            dn_spacer: dn_spacer,
+            whitelist: wl,
+        })
+    }
+
+    let tg_cur = root.field("tgidx")?
+    let tg_enabled = tg_cur.bool_or("enabled", false)?
+    let tg_wl: Vec<Vec<u8>> = []
+    let tg_name = ""
+    let tg_len: u64 = 0u64
+    let tg_max_err: u64 = 0u64
+    let tg_base: u8 = 71u8 // 'G'
+    let tg_min_run: u64 = 0u64
+    let tg_anchor_bc: i64 = -1i64
+    let tg_run_off: i64 = 0i64
+    let tg_max_lead: u64 = 2u64
+    let tg_k: u64 = 4u64
+    if tg_enabled {
+        tg_name = tg_cur.str_or("name", "TGIDX")?
+        tg_len = tg_cur.u64_or("length", 0u64)?
+        tg_max_err = tg_cur.u64_or("max_errors", 1u64)?
+        let ab = tg_cur.str_or("anchor_base", "G")?
+        if ab.len() > 0u64 {
+            tg_base = ab.byte(0u64)
+        }
+        tg_min_run = tg_cur.u64_or("anchor_min_run", 3u64)?
+        let abc = tg_cur.str_or("anchor_bc_name", "")?
+        tg_anchor_bc = find_bc_idx(bc_names, abc)
+        tg_run_off = tg_cur.i64_or("run_offset", 0i64)?
+        tg_max_lead = tg_cur.u64_or("max_leading_anchor", 2u64)?
+        tg_k = tg_cur.u64_or("k", 4u64)?
+        let twl_cur = tg_cur.field("whitelist")?
+        let mut_twl = twl_cur
+        while mut_twl.next_elem()? is .Some(we) {
+            tg_wl.push(std.bytes.of_str(we.as_str()?))
+        }
+        tg_wl.sort()
+    }
+
+    ChemistrySpec {
+        name: name,
+        max_errors_barcode: max_err_bc,
+        max_errors_spacer: max_err_sp,
+        max_errors_tgidx: max_err_tg,
+        kmer_size: kmer_size,
+        barcodes: barcodes,
+        tgidx: TgidxSpec {
+            enabled: tg_enabled,
+            name: tg_name,
+            length: tg_len,
+            max_errors: tg_max_err,
+            anchor_base: tg_base,
+            anchor_min_run: tg_min_run,
+            anchor_bc_idx: tg_anchor_bc,
+            run_offset: tg_run_off,
+            max_leading_anchor: tg_max_lead,
+            k: tg_k,
+            whitelist: tg_wl,
+        },
+    }
+}

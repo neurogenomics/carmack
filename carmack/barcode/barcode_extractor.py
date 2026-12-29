@@ -17,6 +17,7 @@ from carmack.barcode.hybrid_extractor import HybridExtractor
 from carmack.barcode.matchers.alignment_matcher import AlignmentMatcher
 from carmack.barcode.matchers.fixed_position_matcher import FixedPositionMatcher, MatcherBase
 from carmack.barcode.matchers.kmer_matcher import KmerMatcher
+from carmack.barcode.native_backend import resolve_native_binary, run_native_extract_barcodes
 from carmack.chemistry.annotation import format_span, position_key
 from carmack.chemistry.chemistry_factory import ChemistryFactory
 from carmack.chemistry.read_component import ReadComponentType
@@ -189,50 +190,71 @@ class BarcodeExtractor:
             f"Output paths: {bc_all_path}, {bc_valid_path}, {bc_annotated_path}, {bc_counts_path}, {bc_rank_plot_path}, {bc_stats_path}"
         )
 
-        stats_acc = ExtractionStatsAccumulator(self.matchers)
+        native_bin = resolve_native_binary()
+        if native_bin is not None:
+            log.info("Using native barcode extraction backend: %s", native_bin)
+            ex_stats, full_barcode_counts = run_native_extract_barcodes(
+                binary_path=native_bin,
+                input_fastq=self.fastq.filename,
+                compressor=self.fastq.compressor,
+                chemistry=self.chemistry,
+                kmer_size=self.kmer_size,
+                fast=self.fast,
+                n_workers=self.n_workers,
+                bc_all_path=bc_all_path,
+                bc_valid_path=bc_valid_path,
+                bc_annotated_path=bc_annotated_path,
+            )
+        else:
+            stats_acc = ExtractionStatsAccumulator(self.matchers)
 
-        # The gzip streams must be entered BEFORE the executor. Pool workers are
-        # forked on first submit and inherit the streams' pipe write ends, so
-        # `gzip` only sees EOF once the pool is gone. `with` unwinds in reverse,
-        # so the executor has to be innermost for its shutdown to run first --
-        # otherwise the stream close waits on a `gzip` the workers keep alive.
-        with (
-            GzipFile(str(bc_all_path)).open_write_stream() as bc_all_f,
-            GzipFile(str(bc_valid_path)).open_write_stream() as bc_valid_f,
-            GzipFile(str(bc_annotated_path)).open_write_stream() as bc_annotated_f,
-            ProcessPoolExecutor(max_workers=self.n_workers) as executor,
-        ):
-            hybrid_extractor = HybridExtractor(chemistry=self.chemistry, matchers=self.matchers)
-            worker = partial(process_read_batch, hybrid_extractor=hybrid_extractor)
-            log.debug(f"Streaming batches with batch size {self.batch_size}")
+            # The gzip streams must be entered BEFORE the executor. Pool workers are
+            # forked on first submit and inherit the streams' pipe write ends, so
+            # `gzip` only sees EOF once the pool is gone. `with` unwinds in reverse,
+            # so the executor has to be innermost for its shutdown to run first --
+            # otherwise the stream close waits on a `gzip` the workers keep alive.
+            with (
+                GzipFile(str(bc_all_path)).open_write_stream() as bc_all_f,
+                GzipFile(str(bc_valid_path)).open_write_stream() as bc_valid_f,
+                GzipFile(str(bc_annotated_path)).open_write_stream() as bc_annotated_f,
+                ProcessPoolExecutor(max_workers=self.n_workers) as executor,
+            ):
+                hybrid_extractor = HybridExtractor(
+                    chemistry=self.chemistry, matchers=self.matchers
+                )
+                worker = partial(process_read_batch, hybrid_extractor=hybrid_extractor)
+                log.debug(f"Streaming batches with batch size {self.batch_size}")
 
-            # The driver submits its opening window as soon as it is called, and that
-            # first submit is when the pool forks its workers. Calling it before the
-            # progress bar starts its refresh thread keeps the fork single-threaded --
-            # forking a multi-threaded process can leave an inherited lock held for ever
-            # in the child.
-            results = map_batches_in_order(executor, worker, self.iter_batches(), self.n_workers)
+                # The driver submits its opening window as soon as it is called, and that
+                # first submit is when the pool forks its workers. Calling it before the
+                # progress bar starts its refresh thread keeps the fork single-threaded --
+                # forking a multi-threaded process can leave an inherited lock held for ever
+                # in the child.
+                results = map_batches_in_order(
+                    executor, worker, self.iter_batches(), self.n_workers
+                )
 
-            with progress_bar(unit="reads") as pbar:
-                task = pbar.add_task("Extracting barcodes...", total=self.fastq.reads_count)
+                with progress_bar(unit="reads") as pbar:
+                    task = pbar.add_task("Extracting barcodes...", total=self.fastq.reads_count)
 
-                for batch_results, batch_len in results:
-                    for r in batch_results:
-                        annotated = r.get_annotated_readname()
-                        GzipFile.write_string(bc_all_f, f"{annotated}\n")
-                        if r.success and r.full_barcode is not None:
-                            GzipFile.write_string(bc_valid_f, f"{annotated}\n")
-                            ann = ReadAnnotation.parse(r.read_name)
-                            for bc in r.bc_results:
-                                attempt = bc.attempts[-1]
-                                ann.set(bc.bc_name, attempt.match)
-                                start, end = attempt.read_idx
-                                ann.set(position_key(bc.bc_name), format_span(start, end))
-                            FastqFile.write_read(bc_annotated_f, ann.render(), r.read, r.qual)
-                        stats_acc.update(r)
-                    pbar.update(task, advance=batch_len)
+                    for batch_results, batch_len in results:
+                        for r in batch_results:
+                            annotated = r.get_annotated_readname()
+                            GzipFile.write_string(bc_all_f, f"{annotated}\n")
+                            if r.success and r.full_barcode is not None:
+                                GzipFile.write_string(bc_valid_f, f"{annotated}\n")
+                                ann = ReadAnnotation.parse(r.read_name)
+                                for bc in r.bc_results:
+                                    attempt = bc.attempts[-1]
+                                    ann.set(bc.bc_name, attempt.match)
+                                    start, end = attempt.read_idx
+                                    ann.set(position_key(bc.bc_name), format_span(start, end))
+                                FastqFile.write_read(bc_annotated_f, ann.render(), r.read, r.qual)
+                            stats_acc.update(r)
+                        pbar.update(task, advance=batch_len)
 
-        ex_stats = stats_acc.finalize()
+            ex_stats = stats_acc.finalize()
+            full_barcode_counts = stats_acc.full_barcode_counts
 
         # Two of these are conditional. The barcode rank payload is None when no read
         # yielded a full barcode, and the edit-distance payload is None when no barcode
@@ -241,7 +263,7 @@ class BarcodeExtractor:
         mqc_payloads = [
             ex_stats.to_mqc_general_stats(prefix),
             ex_stats.to_mqc_breakdown(prefix),
-            to_mqc_barcode_rank(prefix, stats_acc.full_barcode_counts),
+            to_mqc_barcode_rank(prefix, full_barcode_counts),
             ex_stats.to_mqc_edit_distance(prefix),
         ]
 
@@ -253,11 +275,11 @@ class BarcodeExtractor:
             task = pbar.add_task("Writing summary files...", total=summary_total)
 
             with bc_counts_path.open("w") as f:
-                for bc, count in stats_acc.full_barcode_counts.most_common():
+                for bc, count in full_barcode_counts.most_common():
                     f.write(f"{bc},{count}\n")
             pbar.update(task, advance=1)
 
-            fig = make_barcode_rank_plot(stats_acc.full_barcode_counts)
+            fig = make_barcode_rank_plot(full_barcode_counts)
             fig.savefig(bc_rank_plot_path)
             plt.close(fig)
             pbar.update(task, advance=1)
