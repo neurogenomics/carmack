@@ -25,12 +25,8 @@ gates on it, but it is the one place a wrong offset -- or a library that is not
 this chemistry -- shows up, as mass in the zero bin.
 """
 
-import gzip
-import json
 import logging
 import os
-import subprocess
-import tempfile
 from collections import Counter
 from itertools import chain
 from pathlib import Path
@@ -39,7 +35,8 @@ from carmack.chemistry.annotation import format_span, parse_span
 from carmack.chemistry.chemistry_factory import ChemistryFactory
 from carmack.chemistry.read_component import ReadComponentType
 from carmack.io.fastq_file import FastqFile
-from carmack.io.gzip_file import GzipFile, resolve_gzip_write_command
+from carmack.io.gzip_file import GzipFile
+from carmack.io.native_annotation import stream_annotations
 from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
 from carmack.umi.umi_reporting import UmiExtractionStats
@@ -130,11 +127,6 @@ class UmiExtractor:
         binary = os.environ.get("CARMACK_NATIVE_UMI_BIN")
         if not binary or binary == "0" or self.fastq.compressor != "gzip" or self.umi_offset < 0:
             return None
-        with gzip.open(self.fastq.filename, "rb") as source:
-            header = source.readline()
-            if not header or not all(source.readline() for _ in range(3)):
-                return None
-        self.validate_header(ReadAnnotation.parse(header.strip()[1:].decode()))
         layout = {
             "anchor": self.anchor_pos_key,
             "name": self.umi_name,
@@ -143,34 +135,9 @@ class UmiExtractor:
             "length": self.umi_length,
             "base": ord(self.anchor_base) if self.anchor_base else 0,
         }
-        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
-            spec = Path(tmp) / "layout.json"
-            summary = Path(tmp) / "summary.json"
-            staged = Path(tmp) / "reads.gz"
-            spec.write_text(json.dumps(layout))
-            with (
-                open(self.fastq.filename, "rb") as source,
-                staged.open("wb") as output,
-                subprocess.Popen(["gzip", "-dc"], stdin=source, stdout=subprocess.PIPE) as reader,
-                subprocess.Popen(
-                    resolve_gzip_write_command(), stdin=subprocess.PIPE, stdout=output
-                ) as writer,
-            ):
-                result = subprocess.run(
-                    [str(Path(binary).resolve()), "extract-umis", str(spec), str(summary)],
-                    stdin=reader.stdout,
-                    stdout=writer.stdin,
-                    check=False,
-                )
-            # Status 4 is reserved for inputs requiring Python's general parser.
-            # The reader may see a broken pipe when the fast path stops early.
-            if result.returncode == 4 and not writer.returncode:
-                log.info("Reprocessing noncanonical FASTQ with Python annotation parser")
-                return None
-            result.check_returncode()
-            if reader.returncode or writer.returncode:
-                raise RuntimeError("Compression or decompression failed during UMI extraction")
-            total, missing, short, *runs = json.loads(summary.read_text())
+
+        def parse_counts(data: list) -> UmiExtractionStats:
+            total, missing, short, *runs = data
             accepted = total - missing - short
             if accepted < 0 or (self.anchor_base and sum(runs) != accepted):
                 raise ValueError("Inconsistent UMI extraction counts")
@@ -183,8 +150,17 @@ class UmiExtractor:
                 homopolymer_base=self.anchor_base,
                 homopolymer_run_counts={i: n for i, n in enumerate(runs) if n},
             )
-            staged.replace(destination)
             return stats
+
+        return stream_annotations(
+            self.fastq.filename,
+            destination,
+            binary,
+            "extract-umis",
+            layout,
+            self.validate_header,
+            parse_counts,
+        )
 
     def extract_umis(self, output_dir: str = ".", prefix: str | None = None) -> UmiExtractionStats:
         """Stream the reads, annotate the extracted UMI and write the output files.

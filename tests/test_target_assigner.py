@@ -2063,6 +2063,8 @@ def pool_harness(monkeypatch: pytest.MonkeyPatch) -> PoolHarness:
     Returns:
         The harness every stand-in records into.
     """
+    # This fixture observes the Python pool, which native execution bypasses.
+    monkeypatch.setenv("CARMACK_NATIVE_TARGET_BIN", "0")
     harness = PoolHarness()
     monkeypatch.setattr(target_assigner, "WORKER_ASSIGNER", None)
     monkeypatch.setattr(target_assigner, "ProcessPoolExecutor", harness.executor_factory)
@@ -3485,3 +3487,63 @@ class TestTargetWhitelistOrderSymmetry:
             assert_that(read_gzip_text(dir_fwd / f"sym.{target}.r2.fastq.gz")).is_equal_to(
                 read_gzip_text(dir_rev / f"sym.{target}.r2.fastq.gz")
             )
+
+
+class TestStreamingTargets:
+    @pytest.mark.parametrize("duplicate", [False, True])
+    def test_target_stream(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duplicate: bool
+    ) -> None:
+        binary = os.getenv("CARMACK_NATIVE_TARGET_BIN")
+        if not binary or binary == "0":
+            pytest.skip("requires native assignment executable")
+        src = tmp_path / "in.fastq.gz"
+        reads = [make_annotated_read("first"), *make_real_pool_reads(20)]
+        reads += [make_annotated_read(f"run{n}", run_length=n) for n in range(RUN_LENGTH + 1)]
+        for i in range(len(TARGET_SEQ)):
+            variant = TARGET_SEQ[:i] + "N" + TARGET_SEQ[i + 1 :]
+            reads.append(make_annotated_read(f"variant{i}", index=variant))
+        for i in range(1, RUN_LENGTH):
+            split = ANCHOR_BASE * i + "N" + ANCHOR_BASE * RUN_LENGTH + TARGET_SEQ
+            reads.append(make_annotated_read(f"split{i}", run_length=0, index=split))
+        if duplicate:
+            h, s, q = reads[-1]
+            reads[-1] = (h + " old=1 old=2", s, q)
+        write_fastq(src, reads)
+        ref, observed = tmp_path / "ref", tmp_path / "native"
+        ref.mkdir()
+        observed.mkdir()
+        monkeypatch.setenv("CARMACK_NATIVE_TARGET_BIN", "0")
+        expected = TargetAssigner(str(src), CHEMISTRY).assign_targets(str(ref), "s")
+        monkeypatch.setenv("CARMACK_NATIVE_TARGET_BIN", binary)
+        with mock.patch.object(
+            target_assigner, "ProcessPoolExecutor", wraps=target_assigner.ProcessPoolExecutor
+        ) as executor:
+            actual = TargetAssigner(str(src), CHEMISTRY).assign_targets(str(observed), "s")
+        assert_that(executor.called).is_equal_to(duplicate)
+        assert_that(actual).is_equal_to(expected)
+        assert_that(sorted(p.name for p in observed.iterdir())).is_equal_to(
+            sorted(p.name for p in ref.iterdir())
+        )
+        for p in ref.iterdir():
+            other = observed / p.name
+            if p.suffix == ".gz":
+                assert_that(read_gzip_text(other)).is_equal_to(read_gzip_text(p))
+            else:
+                assert_that(strip_report_run_details(other.read_text())).is_equal_to(
+                    strip_report_run_details(p.read_text())
+                )
+
+    def test_failed_stream_does_not_publish(self, tmp_path: Path) -> None:
+        if os.getenv("CARMACK_NATIVE_TARGET_BIN") in (None, "", "0"):
+            pytest.skip("requires native assignment executable")
+        src = tmp_path / "broken.fastq.gz"
+        write_fastq(src, [make_annotated_read("first")])
+        damaged = bytearray(src.read_bytes())
+        damaged[-8] ^= 1
+        src.write_bytes(damaged)
+        dest = tgidx_fastq(tmp_path)
+        dest.write_bytes(b"previous")
+        with pytest.raises((RuntimeError, gzip.BadGzipFile)):
+            TargetAssigner(str(src), CHEMISTRY).assign_targets(str(tmp_path), OUT_PREFIX)
+        assert_that(dest.read_bytes()).is_equal_to(b"previous")

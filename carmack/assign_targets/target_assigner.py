@@ -22,6 +22,8 @@ target.
 """
 
 import logging
+import os
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from itertools import chain
@@ -31,9 +33,11 @@ from carmack.assign_targets.assign_reporting import AssignCounts, AssignStats
 from carmack.assign_targets.tgidx_locator import locate_anchor_run, locate_tgidx_window
 from carmack.barcode.matchers.kmer_matcher import KmerMatcher
 from carmack.chemistry.annotation import format_span, parse_span, position_key
+from carmack.chemistry.chemistry_base import TGIDX_MAX_LEADING_ANCHOR
 from carmack.chemistry.chemistry_factory import ChemistryFactory
 from carmack.io.fastq_file import FastqFile
 from carmack.io.gzip_file import GzipFile
+from carmack.io.native_annotation import stream_annotations
 from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
 from carmack.parallel import map_batches_in_order
@@ -270,38 +274,63 @@ class TargetAssigner:
 
         return ann.render()
 
-    def assign_targets(self, output_dir: str = ".", prefix: str | None = None) -> AssignStats:
-        """Stream the reads, assign target indices and write the output files.
+    def _native_counts(self, destination: Path) -> AssignCounts | None:
+        binary = os.environ.get("CARMACK_NATIVE_TARGET_BIN")
+        if not binary or binary == "0" or self.fastq.compressor != "gzip":
+            return None
+        # A fixed component or more than one possible target needs the general
+        # matcher's position and spacer tie-breaking rules.
+        targets = sorted(self.matcher.whitelist_set)
+        if (
+            len(targets) != 1
+            or self.matcher.component.start is not None
+            or len(targets[0]) != self.tgidx_length
+            or self.run_offset < 0
+            or self.max_errors >= self.tgidx_length
+        ):
+            return None
+        layout = {
+            "anchor": self.anchor_pos_key,
+            "name": self.tgidx_name,
+            "pos": position_key(self.tgidx_name),
+            "length": self.tgidx_length,
+            "offset": self.run_offset,
+            "base": ord(self.anchor_base),
+            "minimum": self.anchor_min_run,
+            "leading": TGIDX_MAX_LEADING_ANCHOR,
+            "targets": targets,
+            "errors": self.max_errors,
+            "k": self.matcher.k,
+            "none": NO_TARGET,
+        }
 
-        Every input read is re-emitted exactly once, in input order, with its
-        sequence and quality untouched: this stage annotates, it never filters.
-        That holds at every worker count, because the driver yields each batch's
-        results in submission order rather than in the order the workers finished
-        them. ``NONE`` is a valid and expected outcome rather than a failure - it
-        is the correct answer for every scRNA read in a mixed library - which is
-        what makes reads written reconcile with reads read. That is the sharp
-        difference from ``extract-umis``, whose annotated FASTQ holds only the
-        reads it succeeded on, so its output is a subset of its input.
+        def parse_counts(data: list) -> AssignCounts:
+            total, missing, short, misses, runs, edits = data
+            matched = sum(edits)
+            if total != missing + short + misses + matched or sum(runs) != total - missing:
+                raise ValueError("Inconsistent target assignment counts")
+            return AssignCounts(
+                total=total,
+                no_left_anchor_pos=missing,
+                matched=matched,
+                short_window=short,
+                no_match=misses,
+                target_counts=Counter({targets[0]: matched} if matched else {}),
+                edit_distance_counts=Counter({i: n for i, n in enumerate(edits) if n}),
+                run_counts=Counter({i: n for i, n in enumerate(runs) if n}),
+            )
 
-        Args:
-            output_dir: Directory for the generated files.
-            prefix: Prefix for the generated files (default: derived from the
-                input filename).
+        return stream_annotations(
+            self.fastq.filename,
+            destination,
+            binary,
+            "assign-targets",
+            layout,
+            self.validate_header,
+            parse_counts,
+        )
 
-        Returns:
-            The reconciling :class:`AssignStats` for the run.
-
-        Raises:
-            ValueError: If the first annotated read carries no anchor position
-                tag, raised before any output file is opened.
-        """
-        log.info(f"Assigning target indices in {self.fastq.filename}...")
-
-        prefix = prefix or get_prefix(self.fastq.filename)
-        output_path = Path(output_dir)
-        tgidx_fastq_path = output_path / f"{prefix}.r1_tgidx.fastq.gz"
-        tgidx_stats_path = output_path / f"{prefix}.tgidx_stats.txt"
-
+    def _assign_python(self, tgidx_fastq_path: Path) -> AssignCounts:
         counts = AssignCounts()
 
         # Validate the first read's header before opening either output file, so
@@ -358,6 +387,43 @@ class TargetAssigner:
                     counts.add(batch_counts)
                     pbar.update(task, advance=batch_counts.total)
 
+        return counts
+
+    def assign_targets(self, output_dir: str = ".", prefix: str | None = None) -> AssignStats:
+        """Stream the reads, assign target indices and write the output files.
+
+        Every input read is re-emitted exactly once, in input order, with its
+        sequence and quality untouched: this stage annotates, it never filters.
+        That holds at every worker count, because the driver yields each batch's
+        results in submission order rather than in the order the workers finished
+        them. ``NONE`` is a valid and expected outcome rather than a failure - it
+        is the correct answer for every scRNA read in a mixed library - which is
+        what makes reads written reconcile with reads read. That is the sharp
+        difference from ``extract-umis``, whose annotated FASTQ holds only the
+        reads it succeeded on, so its output is a subset of its input.
+
+        Args:
+            output_dir: Directory for the generated files.
+            prefix: Prefix for the generated files (default: derived from the
+                input filename).
+
+        Returns:
+            The reconciling :class:`AssignStats` for the run.
+
+        Raises:
+            ValueError: If the first annotated read carries no anchor position
+                tag, raised before any output file is opened.
+        """
+        log.info(f"Assigning target indices in {self.fastq.filename}...")
+
+        prefix = prefix or get_prefix(self.fastq.filename)
+        output_path = Path(output_dir)
+        tgidx_fastq_path = output_path / f"{prefix}.r1_tgidx.fastq.gz"
+        tgidx_stats_path = output_path / f"{prefix}.tgidx_stats.txt"
+
+        counts = self._native_counts(tgidx_fastq_path)
+        if counts is None:
+            counts = self._assign_python(tgidx_fastq_path)
         stats = counts.to_stats(self.anchor_base)
 
         with tgidx_stats_path.open("w") as report_file:

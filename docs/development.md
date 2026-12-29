@@ -135,3 +135,18 @@ The native path handles canonical headers. If input needs the general parser, fo
 when a tag is repeated or the UMI is already annotated, the staged output is discarded and
 Python processes the file from the beginning. Empty, plain and LZ4 inputs use Python.
 An I/O failure stops the command.
+
+## Native target assignment
+
+The image sets `CARMACK_NATIVE_TARGET_BIN` to the compiled executable. Set it to
+`0` to use the Python worker pool. For a source checkout, set it to the absolute
+path of the same executable built for barcode extraction.
+
+The native stream handles canonical gzip reads for a single variable-position
+target. The configured whitelist, seed, window and edit budget come from the same
+assigner as the Python path. Multiple targets and layouts requiring position
+checks stay on the general matcher. If an annotation needs the general parser,
+the staged output is discarded and the input is processed again in Python.
+Python writes all reports. Test both paths with
+`python -m pytest tests/test_target_assigner.py tests/test_umi_extractor.py`
+and the full golden suite. The pool harness explicitly exercises Python.
