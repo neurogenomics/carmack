@@ -1,9 +1,13 @@
 # pylint: disable=missing-function-docstring, missing-class-docstring
 
+import gzip
 import os
 import subprocess
 import unittest
 from pathlib import Path
+
+import pytest
+from assertpy import assert_that
 
 from carmack.io.fastq_file import FastqFile
 from tests.utils import gzip_bytes, with_temporary_folder
@@ -134,3 +138,55 @@ class TestFastqFileReadFailure(unittest.TestCase):
             self.count_reads(filename)
 
         self.assertEqual(caught.exception.returncode, 1)
+
+
+class TestFastqFileValidation:
+    """FASTQ framing errors must fail explicitly instead of silently truncating."""
+
+    @staticmethod
+    def write_fastq(tmp_path: Path, text: str, compressed: bool) -> str:
+        path = tmp_path / ("reads.fastq.gz" if compressed else "reads.fastq")
+        payload = text.encode()
+        path.write_bytes(gzip.compress(payload) if compressed else payload)
+        return str(path)
+
+    @pytest.mark.parametrize("compressed", [False, True])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "@ok\nAC\n+\nII\n@truncated\nAC\n+\n",
+            "not-a-header\nAC\n+\nII\n",
+            "@read\nAC\nnot-plus\nII\n",
+            "@read\nAC\n+\nI\n",
+            "@\nAC\n+\nII\n",
+        ],
+    )
+    def test_invalid_fastq_fails_with_filename_and_record(
+        self, tmp_path: Path, text: str, compressed: bool
+    ) -> None:
+        path = self.write_fastq(tmp_path, text, compressed)
+        with pytest.raises(ValueError, match=r"FASTQ.*record") as error:
+            list(FastqFile(path).open_read_iterator(as_string=True))
+        assert_that(str(error.value)).contains(path)
+
+    @pytest.mark.parametrize("compressed", [False, True])
+    def test_read_count_rejects_partial_records(self, tmp_path: Path, compressed: bool) -> None:
+        path = self.write_fastq(tmp_path, "@read\nAC\n+\n", compressed)
+        with pytest.raises(ValueError, match="FASTQ"):
+            _ = FastqFile(path).reads_count
+
+    @pytest.mark.parametrize("compressed", [False, True])
+    def test_interleaved_pair_decodes_plain_and_compressed(
+        self, tmp_path: Path, compressed: bool
+    ) -> None:
+        path = self.write_fastq(tmp_path, "@read/1\nAC\n+\nII\n@read/2\nGT\n+\nJJ\n", compressed)
+        records = list(FastqFile(path, paired_end=True).open_read_iterator(as_string=True))
+        assert_that(records).is_equal_to([("read/1", "AC", "II", "read/2", "GT", "JJ")])
+
+    @pytest.mark.parametrize("compressed", [False, True])
+    def test_interleaved_input_cannot_end_with_unpaired_record(
+        self, tmp_path: Path, compressed: bool
+    ) -> None:
+        path = self.write_fastq(tmp_path, "@read/1\nAC\n+\nII\n", compressed)
+        with pytest.raises(ValueError, match="FASTQ"):
+            list(FastqFile(path, paired_end=True).open_read_iterator(as_string=True))

@@ -42,67 +42,96 @@ class FastqFile(GzipFile):
                 line_count += 1
 
         lines_per_record = LINES_PER_PAIRED_READ if self.paired_end else LINES_PER_READ
+        if line_count % lines_per_record:
+            raise ValueError(
+                f"Invalid FASTQ {self.filename!r}: incomplete record or interleaved pair "
+                f"({line_count} lines; expected a multiple of {lines_per_record})."
+            )
         return line_count // lines_per_record
 
     def open_read_iterator(self, as_string: bool = False):
-        """
-        Open a fastq file for reading. Returns a generator that yields
-        """
-        line_index = 0
-        stream = None
+        """Yield complete four-line FASTQ records, rejecting malformed or truncated input.
 
-        if self.compressor is not None:
+        ``paired_end`` means interleaved records in one file. With ``as_string=True``
+        every field is text for both plain and compressed inputs. The legacy default
+        retains the underlying stream's type (text for plain, bytes for compressed).
+        """
+        is_bytes = self.compressor is not None
+        strip_chars = b"\r\n" if is_bytes else "\r\n"
+        at = b"@" if is_bytes else "@"
+        plus = b"+" if is_bytes else "+"
+        decode_fields = as_string and is_bytes
+        paired_end = self.paired_end
+
+        if is_bytes:
             stream = SubprocessStream([self.compressor, "-c", "-d", self.filename], mode="r")
         else:
             stream = open(self.filename, "r")
 
+        pending_mate = None
+        partial_error = None
+        record_number = 0
         with stream as fastq_file:
-            for line in fastq_file:
-                if line_index == 0:
-                    name1 = line.strip()[1:]
-                elif line_index == 1:
-                    seq1 = line.strip()
-                elif line_index == 3:
-                    qual1 = line.strip()
-                elif line_index == 4:
-                    name2 = line.strip()[1:]
-                elif line_index == 5:
-                    seq2 = line.strip()
-                elif line_index == 7:
-                    qual2 = line.strip()
+            it = iter(fastq_file)
+            for header in it:
+                record_number += 1
+                seq = next(it, None)
+                separator = next(it, None)
+                qual = next(it, None)
+                if seq is None or separator is None or qual is None:
+                    partial_error = ValueError(
+                        f"Invalid FASTQ {self.filename!r} at record {record_number}: "
+                        "incomplete four-line record."
+                    )
+                    break
 
-                line_index += 1
-                if not (self.paired_end) and line_index == LINES_PER_READ:
-                    line_index = 0
+                header = header.rstrip(strip_chars)
+                seq = seq.rstrip(strip_chars)
+                separator = separator.rstrip(strip_chars)
+                qual = qual.rstrip(strip_chars)
 
-                if line_index == LINES_PER_PAIRED_READ:
-                    line_index = 0
+                if not header.startswith(at) or len(header) == 1:
+                    raise ValueError(
+                        f"Invalid FASTQ {self.filename!r} at record {record_number}: "
+                        "expected a non-empty @ read header."
+                    )
+                if not separator.startswith(plus):
+                    raise ValueError(
+                        f"Invalid FASTQ {self.filename!r} at record {record_number}: "
+                        "expected a + separator."
+                    )
+                if len(seq) != len(qual):
+                    raise ValueError(
+                        f"Invalid FASTQ {self.filename!r} at record {record_number}: "
+                        f"sequence and quality lengths differ ({len(seq)} != {len(qual)})."
+                    )
 
-                if line_index == 0:
-                    if self.paired_end:
-                        if as_string:
-                            yield (
-                                name1.decode("UTF-8"),
-                                seq1.decode("UTF-8"),
-                                qual1.decode("UTF-8"),
-                                name2.decode("UTF-8"),
-                                seq2.decode("UTF-8"),
-                                qual2.decode("UTF-8"),
-                            )
-                        else:
-                            yield (name1, seq1, qual1, name2, seq2, qual2)
-                    else:
-                        if as_string:
-                            if self.compressor is None:
-                                yield (name1, seq1, qual1)
-                            else:
-                                yield (
-                                    name1.decode("UTF-8"),
-                                    seq1.decode("UTF-8"),
-                                    qual1.decode("UTF-8"),
-                                )
-                        else:
-                            yield (name1, seq1, qual1)
+                if decode_fields:
+                    fields = (
+                        header[1:].decode("UTF-8"),
+                        seq.decode("UTF-8"),
+                        qual.decode("UTF-8"),
+                    )
+                else:
+                    fields = (header[1:], seq, qual)
+
+                if not paired_end:
+                    yield fields
+                elif pending_mate is None:
+                    pending_mate = fields
+                else:
+                    yield (*pending_mate, *fields)
+                    pending_mate = None
+
+        # Check the decompressor's exit status first: a broken gzip stream should retain
+        # its more informative compressor failure, including when it cut a record short.
+        if partial_error is not None:
+            raise partial_error
+        if pending_mate is not None:
+            raise ValueError(
+                f"Invalid FASTQ {self.filename!r} at record {record_number}: "
+                "interleaved input ends without the second mate."
+            )
 
     @staticmethod
     def write_read(file_stream, name: str, seq: str, qual: str) -> None:
