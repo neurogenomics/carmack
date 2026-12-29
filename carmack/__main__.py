@@ -14,8 +14,6 @@ import rich_click as click
 
 import carmack
 from carmack.assign_targets.target_assigner import DEFAULT_MAX_WORKERS, TargetAssigner
-from carmack.barcode.barcode_extractor import BarcodeExtractor
-from carmack.cell_caller.cell_caller import CellCaller
 from carmack.linear_dedup.linear_dedup import LinearDedup
 from carmack.prepare_reads.read_preparer import DEFAULT_MAX_WORKERS as PREPARE_READS_DEFAULT_MAX_WORKERS
 from carmack.prepare_reads.read_preparer import ReadPreparer
@@ -154,6 +152,8 @@ def extract_barcodes(fastq, chemistry, output_dir, prefix, cpu_count, fast):
     2. Kmer seed-and-extend (handles indels within tolerance)
     3. Local alignment (handles complex errors unless --fast is set)
     """
+
+    from carmack.barcode.barcode_extractor import BarcodeExtractor
 
     log.info("Extracting barcodes from FASTQ file...")
     extractor = BarcodeExtractor(fastq, chemistry, n_workers=cpu_count, fast=fast)
@@ -338,6 +338,8 @@ def call_cells(bed, bam, bai, force_n, min_overlap, visualise, output_dir, prefi
     set). The output files (barcodes, peaks and peak-barcode matrix) are saved to the output
     directory. If visualise is set, a plot of the barcode rank is saved to the output directory.
     """
+    from carmack.cell_caller.cell_caller import CellCaller
+
     log.info("Calling cells based on peak overlaps...")
     if bai is None:
         bai = get_bai(bam)

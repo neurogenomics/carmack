@@ -1,9 +1,13 @@
 # pylint: disable=missing-function-docstring, missing-class-docstring
 
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+import pytest
+from assertpy import assert_that
 from click.testing import CliRunner
 
 import carmack.__main__
@@ -17,6 +21,22 @@ BED_PATH = "tests/data/atac_k562_peaks.sorted.bed"
 BC_VALID_PATH = "tests/data/bc_valid.csv"
 LINEAR_DEDUP_BAM_PATH = "tests/data/linear_dedup_fixture.bam"
 LINEAR_DEDUP_BAI_PATH = "tests/data/linear_dedup_fixture.bam.bai"
+
+
+@pytest.mark.parametrize("option", ["--help", "--version"])
+def test_cli_metadata_without_plotting_or_cell_calling(option: str) -> None:
+    """Each task reads the version in a fresh process, even for non-plotting commands."""
+    script = (
+        "import sys\n"
+        "sys.modules['matplotlib.pyplot'] = sys.modules['kneed'] = None\n"
+        "from carmack.__main__ import carmack_cli\n"
+        "carmack_cli(prog_name='carmack')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, option], capture_output=True, text=True, check=True
+    )
+    expected = "extract-barcodes" if option == "--help" else carmack.__version__
+    assert_that(result.stdout).contains(expected)
 
 
 @mock.patch("carmack.__main__.carmack_cli")
@@ -69,7 +89,7 @@ class TestCli(unittest.TestCase):
         # print(result)
         self.assertTrue(result.exit_code == 2)
 
-    @mock.patch("carmack.__main__.BarcodeExtractor", autospec=True)
+    @mock.patch("carmack.barcode.barcode_extractor.BarcodeExtractor", autospec=True)
     def test_cli_command_barcode_extractor(self, mock_barcode_extractor):
         """Test barcode_extractor"""
 
@@ -84,7 +104,7 @@ class TestCli(unittest.TestCase):
         self.assertTrue(result.exit_code == 0)
         mock_barcode_extractor.assert_called_once_with(R1_PATH, "hydrop", n_workers=1, fast=False)
 
-    @mock.patch("carmack.__main__.BarcodeExtractor", autospec=True)
+    @mock.patch("carmack.barcode.barcode_extractor.BarcodeExtractor", autospec=True)
     def test_cli_command_barcode_extractor_fast_mode(self, mock_barcode_extractor):
         """Test barcode_extractor with fast mode enabled."""
 
@@ -262,7 +282,7 @@ class TestCli(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertIn("split", result.output.lower())
 
-    @mock.patch("carmack.__main__.CellCaller", autospec=True)
+    @mock.patch("carmack.cell_caller.cell_caller.CellCaller", autospec=True)
     def test_cli_command_call_cells(self, mock_cell_caller):
         """Test call-cells command with all required arguments."""
         # Init - don't include None values in params dict
@@ -282,7 +302,7 @@ class TestCli(unittest.TestCase):
         mock_cell_caller.return_value.compute_matrix.assert_called_once_with(min_overlap=1)
         mock_cell_caller.return_value.export.assert_called_once_with(".", "", None)
 
-    @mock.patch("carmack.__main__.CellCaller", autospec=True)
+    @mock.patch("carmack.cell_caller.cell_caller.CellCaller", autospec=True)
     def test_cli_command_call_cells_with_visualise(self, mock_cell_caller):
         """Test call-cells command with visualise flag."""
         params = {"output_dir": ".", "prefix": "test", "min_overlap": "1"}
@@ -299,7 +319,7 @@ class TestCli(unittest.TestCase):
         mock_cell_caller.return_value.make_plot.assert_called_once_with(force_n=None)
         mock_cell_caller.return_value.make_plot.return_value.savefig.assert_called_once()
 
-    @mock.patch("carmack.__main__.CellCaller", autospec=True)
+    @mock.patch("carmack.cell_caller.cell_caller.CellCaller", autospec=True)
     def test_cli_command_call_cells_with_force_n(self, mock_cell_caller):
         """Test call-cells command with force_n option."""
         params = {"output_dir": ".", "prefix": "", "force_n": "10", "min_overlap": "5"}
@@ -311,7 +331,7 @@ class TestCli(unittest.TestCase):
         mock_cell_caller.return_value.compute_matrix.assert_called_once_with(min_overlap=5)
         mock_cell_caller.return_value.export.assert_called_once_with(".", "", 10)
 
-    @mock.patch("carmack.__main__.CellCaller", autospec=True)
+    @mock.patch("carmack.cell_caller.cell_caller.CellCaller", autospec=True)
     def test_cli_command_call_cells_auto_bai(self, mock_cell_caller):
         """Test call-cells command auto-detects BAI when not provided."""
         cmd = ["call-cells", BED_PATH, TAGGED_BAM_PATH, "--output_dir", "."]
@@ -319,7 +339,7 @@ class TestCli(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 0)
 
-    @mock.patch("carmack.__main__.CellCaller", autospec=True)
+    @mock.patch("carmack.cell_caller.cell_caller.CellCaller", autospec=True)
     def test_cli_command_call_cells_help(self, mock_cell_caller):
         """Test call-cells --help displays help message."""
         result = self.invoke_cli(["call-cells", "--help"])
