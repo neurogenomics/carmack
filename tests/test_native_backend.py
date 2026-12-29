@@ -212,3 +212,20 @@ class TestNativeInput:
         extractor.extract_barcodes(str(tmp_path), "sample")
         assert_that(extractor.total_reads).is_equal_to(len(data.splitlines()) // 4)
         assert_that(extractor.batch_size).is_equal_to(extractor.calc_batch_size())
+
+    @pytest.mark.parametrize(("sequence", "seed"), [("", 4), ("NNN", 4), ("ACGT", 5)])
+    def test_short_reads_fail_in_both_backends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sequence: str, seed: int
+    ) -> None:
+        binary = resolve_native_binary()
+        if binary is None:
+            pytest.skip("requires the native binary")
+        path = tmp_path / "short.fastq.gz"
+        data = f"@short\n{sequence}\n+\n{'I' * len(sequence)}\n"
+        path.write_bytes(gzip.compress(data.encode()))
+        for name, value in (("reference", "0"), ("native", str(binary))):
+            monkeypatch.setenv(NATIVE_BIN_ENV, value)
+            extractor = BarcodeExtractor(str(path), "carmack_custom_seq_1_0", kmer_size=seed)
+            with pytest.raises(ValueError, match="too short for k-mer matching"):
+                extractor.extract_barcodes(str(tmp_path), name)
+            assert_that((tmp_path / f"{name}.bc_stats.txt").exists()).is_false()

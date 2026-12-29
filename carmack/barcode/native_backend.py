@@ -294,6 +294,10 @@ def run_native_extract_barcodes(
                 native_proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, env=env)
 
             _, native_err = native_proc.communicate()
+            # An early rejection may also close the input pipe on the decompressor.
+            # Report the cause before its secondary broken-pipe error.
+            if native_proc.returncode == 3:
+                raise ValueError(native_err.decode("utf-8", errors="replace").strip())
             decomp_err = b""
             if decomp_proc is not None:
                 _, decomp_err = decomp_proc.communicate()

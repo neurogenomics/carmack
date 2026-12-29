@@ -792,6 +792,9 @@ priv fn build_summary_json(
     std.bytes.Bytes.into_vec(move out)
 }
 
+@derive(Copy, Show)
+struct ShortRead { length: u64, seed: u64 }
+
 priv fn run_one_chunk(
     eng: RuntimeEngine,
     cfg: ExtractConfig,
@@ -807,12 +810,26 @@ priv fn run_one_chunk(
     mut perfect: u64,
     mut corrok: u64,
     mut fail_cnt: u64,
-) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, ShortRead } {
     let consumed = parse_complete_records(in_buf.view_of(), cfg.chunk_reads, is_eof, mut spans)?
     if spans.len() == 0u64 {
         return false
     }
 
+    // Exact matches skip seeding. Otherwise Python rejects a short read before
+    // the k-mer search, even if its component would have no candidates.
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let length = span.seq_e - span.seq_s
+        if length < eng.spec.kmer_size {
+            let seq = in_buf.view_range(span.seq_s, span.seq_e)
+            for bi in 0..eng.fixed.len() {
+                if !carmack_blood.matchers.match_fixed(eng.fixed[bi], seq).matched {
+                    fail ShortRead { length: length, seed: eng.spec.kmer_size }
+                }
+            }
+        }
+    }
     let n_reads = spans.len()
     let threads = if cfg.threads == 0u64 { 1u64 } else { cfg.threads }
     if threads <= 1u64 || n_reads < 128u64 {
@@ -856,7 +873,7 @@ priv fn run_one_chunk(
     true
 }
 
-priv fn run_extract_barcodes(cfg: ExtractConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn run_extract_barcodes(cfg: ExtractConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed, ShortRead } {
     let spec_bytes = std.sys.Fs.read_regular_bounded(cfg.spec_path, 67108864u64)?
     let spec = carmack_blood.spec.load_spec_bytes(spec_bytes.view_of())?
     let eng = build_engine(move spec, cfg.fast)
@@ -1006,6 +1023,10 @@ pub fn main() -> u8 {
             std.json.Bad { .. } => {
                 std.sys.Stdio.eprintln("bad spec json")
                 return 1u8
+            }
+            ShortRead { length, seed } => {
+                std.sys.Stdio.eprintln("Read segment too short for k-mer matching: read length $length, k=$seed")
+                return 3u8
             }
             std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("malformed fastq")
