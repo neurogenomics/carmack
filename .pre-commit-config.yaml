@@ -1,0 +1,7 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=1024", "--enforce-all"]
+        exclude: "^tests/data/hydrop_scatac_1_S1_R1\\.(sorted\\.bam\\.bai|dedup\\.tagged\\.bam(\\.bai)?)$"
