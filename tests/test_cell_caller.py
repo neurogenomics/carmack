@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 import pysam
 import pytest
@@ -124,7 +126,9 @@ class TestCellCallerIntegrity:
     """Checks for exported matrix identity, CIGAR overlap counting, and absent knees."""
 
     @staticmethod
-    def make_caller(tmp_path, bed_text: str, reads: list[tuple[int, str, int]]) -> CellCaller:
+    def make_caller(
+        tmp_path: Path, bed_text: str, reads: list[tuple[int, str, int]]
+    ) -> CellCaller:
         """Write sorted alignments; each tuple is (start, CIGAR, query length)."""
         bed = tmp_path / "peaks.bed"
         bed.write_text(bed_text)
@@ -145,7 +149,7 @@ class TestCellCallerIntegrity:
         pysam.index(str(bam))
         return CellCaller(str(bed), str(bam))
 
-    def test_export_peak_coordinates_follow_matrix_row_order(self, tmp_path) -> None:
+    def test_export_peak_coordinates_follow_matrix_row_order(self, tmp_path: Path) -> None:
         caller = self.make_caller(
             tmp_path,
             "chr1\t100\t120\tz_peak\t0\t.\nchr1\t300\t320\ta_peak\t0\t.\n",
@@ -162,7 +166,7 @@ class TestCellCallerIntegrity:
             {("chr1", "100", "120"): 1, ("chr1", "300", "320"): 2}
         )
 
-    def test_repeated_interval_is_exported_once(self, tmp_path) -> None:
+    def test_repeated_interval_is_exported_once(self, tmp_path: Path) -> None:
         caller = self.make_caller(
             tmp_path,
             "chr1\t100\t120\tpeak\t0\t.\nchr1\t100\t120\tpeak\t0\t.\n",
@@ -176,7 +180,7 @@ class TestCellCallerIntegrity:
         assert_that(matrix.shape[0]).is_equal_to(1)
         assert_that(matrix.toarray().tolist()).is_equal_to([[1]])
 
-    def test_distinct_intervals_cannot_share_peak_name(self, tmp_path) -> None:
+    def test_distinct_intervals_cannot_share_peak_name(self, tmp_path: Path) -> None:
         caller = self.make_caller(
             tmp_path,
             "chr1\t100\t120\tpeak\t0\t.\nchr1\t300\t320\tpeak\t0\t.\n",
@@ -186,7 +190,9 @@ class TestCellCallerIntegrity:
             caller.compute_matrix()
 
     @pytest.mark.parametrize("cigar", ["10M100N10M", "10M100D10M"])
-    def test_unaligned_reference_gap_does_not_overlap_peak(self, tmp_path, cigar: str) -> None:
+    def test_unaligned_reference_gap_does_not_overlap_peak(
+        self, tmp_path: Path, cigar: str
+    ) -> None:
         caller = self.make_caller(tmp_path, "chr1\t130\t140\tgap\t0\t.\n", [(100, cigar, 20)])
         caller.compute_matrix()
         assert_that(caller.matrix.sum_barcodes()).is_equal_to([0])
@@ -197,14 +203,14 @@ class TestCellCallerIntegrity:
         assert_that(matrix.get_value("b", "cell")).is_equal_to(1)
         assert_that(matrix.matrix.shape).is_equal_to((2, 1))
 
-    def test_flat_rank_curve_requires_explicit_cell_count(self, tmp_path) -> None:
+    def test_flat_rank_curve_requires_explicit_cell_count(self, tmp_path: Path) -> None:
         caller = self.make_caller(tmp_path, "chr1\t100\t120\tpeak\t0\t.\n", [(100, "20M", 20)])
         caller.compute_matrix()
         with pytest.raises(ValueError, match="force_n"):
             caller.export(str(tmp_path), "out")
         assert_that((tmp_path / "out_matrix.mtx").exists()).is_false()
 
-    def test_empty_matrix_can_be_exported_with_force_all(self, tmp_path) -> None:
+    def test_empty_matrix_can_be_exported_with_force_all(self, tmp_path: Path) -> None:
         caller = self.make_caller(tmp_path, "chr1\t100\t120\tpeak\t0\t.\n", [])
         caller.compute_matrix()
         caller.export(str(tmp_path), "out", force_n=0)

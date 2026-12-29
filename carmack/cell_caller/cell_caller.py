@@ -84,11 +84,6 @@ class CellCaller:
                 peaks.append(entry)
         peaks = tuple(peaks)
         peak_names = [peak["name"] for peak in peaks]
-        if len(set(peak_names)) != len(peak_names):
-            raise ValueError(
-                "Duplicate peak names identify different intervals. Assign a unique BED "
-                "name to each interval before calling cells."
-            )
         with pysam.AlignmentFile(self.bam_path, "rb", index_filename=self.bai_path) as bam:
             barcodes = {read.get_tag("CB") for read in bam}
         self.matrix = PeakBarcodeMatrix(peak_names=peak_names, barcodes=barcodes, force=force)
