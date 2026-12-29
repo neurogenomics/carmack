@@ -190,3 +190,14 @@ class TestFastqFileValidation:
         path = self.write_fastq(tmp_path, "@read/1\nAC\n+\nII\n", compressed)
         with pytest.raises(ValueError, match="FASTQ"):
             list(FastqFile(path, paired_end=True).open_read_iterator(as_string=True))
+
+    @pytest.mark.parametrize("compressed", [False, True])
+    def test_trailing_blank_line_and_trailing_whitespace_match_legacy(
+        self, tmp_path: Path, compressed: bool
+    ) -> None:
+        path = self.write_fastq(tmp_path, "@read \nACGT \n+\nIIII\n\n", compressed)
+        fq = FastqFile(path)
+        assert_that(fq.reads_count).is_equal_to(1)
+        assert_that(list(fq.open_read_iterator(as_string=True))).is_equal_to(
+            [("read", "ACGT", "IIII")]
+        )

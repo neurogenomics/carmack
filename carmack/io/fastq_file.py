@@ -38,7 +38,9 @@ class FastqFile(GzipFile):
             stream = open(self.filename, "r")
 
         with stream as fastq_file:
-            for _ in fastq_file:
+            for line in fastq_file:
+                if not line.strip():
+                    continue
                 line_count += 1
 
         lines_per_record = LINES_PER_PAIRED_READ if self.paired_end else LINES_PER_READ
@@ -57,7 +59,6 @@ class FastqFile(GzipFile):
         retains the underlying stream's type (text for plain, bytes for compressed).
         """
         is_bytes = self.compressor is not None
-        strip_chars = b"\r\n" if is_bytes else "\r\n"
         at = b"@" if is_bytes else "@"
         plus = b"+" if is_bytes else "+"
         decode_fields = as_string and is_bytes
@@ -74,6 +75,9 @@ class FastqFile(GzipFile):
         with stream as fastq_file:
             it = iter(fastq_file)
             for header in it:
+                header = header.rstrip()
+                if not header:
+                    continue
                 record_number += 1
                 seq = next(it, None)
                 separator = next(it, None)
@@ -85,10 +89,9 @@ class FastqFile(GzipFile):
                     )
                     break
 
-                header = header.rstrip(strip_chars)
-                seq = seq.rstrip(strip_chars)
-                separator = separator.rstrip(strip_chars)
-                qual = qual.rstrip(strip_chars)
+                seq = seq.rstrip()
+                separator = separator.rstrip()
+                qual = qual.rstrip()
 
                 if not header.startswith(at) or len(header) == 1:
                     raise ValueError(
