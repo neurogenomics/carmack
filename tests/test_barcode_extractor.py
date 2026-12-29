@@ -401,6 +401,7 @@ class TestBarcodeExtractor:
         three aggregate files (bc_counts, bc_rank, bc_stats) at finalisation."""
         import carmack.barcode.barcode_extractor as barcode_extractor_module
 
+        monkeypatch.setenv("CARMACK_NATIVE_BIN", "")
         result = ReadMatchResult(
             read_name="read1",
             read="A" * 50,
@@ -527,6 +528,7 @@ class TestBarcodeExtractor:
         writes the edit-distance MultiQC payload runs in-process where coverage can see it."""
         import carmack.barcode.barcode_extractor as barcode_extractor_module
 
+        monkeypatch.setenv("CARMACK_NATIVE_BIN", "")
         result = ReadMatchResult(
             read_name="read1",
             read="A" * 50,
@@ -670,6 +672,7 @@ class TestBarcodeExtractor:
         from carmack.chemistry.annotation import parse_span
         from carmack.io.read_annotation import ReadAnnotation
 
+        monkeypatch.setenv("CARMACK_NATIVE_BIN", "")
         # read1: valid; barcodes sit at distinct spans so read[start:end] == candidate.
         read1_seq = "CAGTGTGGAA" + "NNNNN" + "ACGGTGGACT" + "NNNNN" + "GAACAGTAGT"
         read1 = ReadMatchResult(

@@ -1,0 +1,1038 @@
+namespace carmack_blood.main
+
+struct RuntimeEngine {
+    spec: carmack_blood.spec.ChemistrySpec
+    fixed: Vec<carmack_blood.matchers.FixedMatcher>
+    kmer: Vec<carmack_blood.matchers.KmerMatcher>
+    align: Vec<carmack_blood.matchers.AlignMatcher>
+    prev_bc: Vec<i64>
+    comp_len: Vec<u64>
+    fast: bool
+}
+
+struct ExtractConfig {
+    spec_path: str
+    input_path: str
+    out_all_path: str
+    out_valid_path: str
+    out_annotated_path: str
+    summary_path: str
+    fast: bool
+    fifo: bool
+    threads: u64
+    chunk_reads: u64
+}
+
+priv fn build_engine(move spec: carmack_blood.spec.ChemistrySpec, fast: bool) -> RuntimeEngine {
+    let fixed: Vec<carmack_blood.matchers.FixedMatcher> = []
+    let kmer: Vec<carmack_blood.matchers.KmerMatcher> = []
+    let align: Vec<carmack_blood.matchers.AlignMatcher> = []
+    let prev_bc: Vec<i64> = []
+    let comp_len: Vec<u64> = []
+
+    for i in 0..spec.barcodes.len() {
+        let bc = spec.barcodes[i]
+        fixed.push(carmack_blood.matchers.build_fixed_matcher(bc))
+        kmer.push(carmack_blood.matchers.build_kmer_matcher_raw(
+            i,
+            bc.has_start,
+            bc.start,
+            bc.length,
+            bc.has_drift,
+            bc.drift_tolerance,
+            bc.up_spacer.clone(),
+            bc.dn_spacer.clone(),
+            bc.whitelist.clone(),
+            spec.kmer_size,
+            spec.max_errors_barcode,
+        ))
+        if !fast {
+            align.push(carmack_blood.matchers.build_align_matcher(bc, spec.max_errors_barcode))
+        }
+        prev_bc.push(bc.prev_bc_idx)
+        comp_len.push(bc.length)
+    }
+
+    RuntimeEngine {
+        spec: spec,
+        fixed: fixed,
+        kmer: kmer,
+        align: align,
+        prev_bc: prev_bc,
+        comp_len: comp_len,
+        fast: fast,
+    }
+}
+
+priv fn method_name(m: u8) -> str {
+    if m == carmack_blood.matchers.METHOD_EXACTMATCH { return "EXACTMATCH" }
+    if m == carmack_blood.matchers.METHOD_KMERMATCH { return "KMERMATCH" }
+    if m == carmack_blood.matchers.METHOD_ALIGNMATCH { return "ALIGNMATCH" }
+    "NONE"
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11u8 || b == 12u8
+}
+
+priv struct BcMethodStats {
+    attempts: u64
+    success: u64
+    fail: u64
+    ambiguous: u64
+    spacer_present: u64
+    ed_counts: [u64; 32]
+}
+
+priv fn new_bc_method_stats() -> BcMethodStats {
+    BcMethodStats {
+        attempts: 0u64,
+        success: 0u64,
+        fail: 0u64,
+        ambiguous: 0u64,
+        spacer_present: 0u64,
+        ed_counts: [0u64; 32],
+    }
+}
+
+priv fn merge_stats(mut dst: Vec<BcMethodStats>, src: [BcMethodStats]) {
+    for i in 0..src.len() {
+        dst[i].attempts += src[i].attempts
+        dst[i].success += src[i].success
+        dst[i].fail += src[i].fail
+        dst[i].ambiguous += src[i].ambiguous
+        dst[i].spacer_present += src[i].spacer_present
+        for e in 0..32 {
+            dst[i].ed_counts[e] += src[i].ed_counts[e]
+        }
+    }
+}
+
+priv struct ReadScratch {
+    terminal: Vec<bool>
+    matched: Vec<bool>
+    ambiguous_at: Vec<u8>
+    succeeded_at: Vec<u8>
+    match_bc_idx: Vec<i64>
+    match_start: Vec<u64>
+    match_end: Vec<u64>
+    search_tracker: Vec<u64>
+    status_buf: Vec<std.bytes.Bytes>
+    line_buf: std.bytes.Bytes
+    full_bc_buf: std.bytes.Bytes
+    atts: Vec<carmack_blood.matchers.MatchAttempt>
+    ms: carmack_blood.matchers.MatcherScratch
+    tok_s: Vec<u64>
+    tok_e: Vec<u64>
+    pass_idx: Vec<u64>
+    tag_ks: Vec<u64>
+    tag_ke: Vec<u64>
+    tag_vs: Vec<u64>
+    tag_ve: Vec<u64>
+    tag_bc_override: Vec<i64>
+    tag_pos_override: Vec<i64>
+    bc_seen: Vec<bool>
+    pos_seen: Vec<bool>
+}
+
+priv fn new_read_scratch(n_bc: u64) -> ReadScratch {
+    let status_buf: Vec<std.bytes.Bytes> = Vec.with_capacity(n_bc)
+    for _ in 0..n_bc {
+        status_buf.push(std.bytes.Bytes.with_capacity(64u64))
+    }
+    ReadScratch {
+        terminal: Vec.filled(n_bc, false),
+        matched: Vec.filled(n_bc, false),
+        ambiguous_at: Vec.filled(n_bc, 0u8),
+        succeeded_at: Vec.filled(n_bc, 0u8),
+        match_bc_idx: Vec.filled(n_bc, -1i64),
+        match_start: Vec.filled(n_bc, 0u64),
+        match_end: Vec.filled(n_bc, 0u64),
+        search_tracker: Vec.filled(n_bc, 0u64),
+        status_buf: status_buf,
+        line_buf: std.bytes.Bytes.with_capacity(256u64),
+        full_bc_buf: std.bytes.Bytes.with_capacity(64u64),
+        atts: Vec.with_capacity(16u64),
+        ms: carmack_blood.matchers.new_matcher_scratch(),
+        tok_s: Vec.with_capacity(16u64),
+        tok_e: Vec.with_capacity(16u64),
+        pass_idx: Vec.with_capacity(8u64),
+        tag_ks: Vec.with_capacity(16u64),
+        tag_ke: Vec.with_capacity(16u64),
+        tag_vs: Vec.with_capacity(16u64),
+        tag_ve: Vec.with_capacity(16u64),
+        tag_bc_override: Vec.with_capacity(16u64),
+        tag_pos_override: Vec.with_capacity(16u64),
+        bc_seen: Vec.filled(n_bc, false),
+        pos_seen: Vec.filled(n_bc, false),
+    }
+}
+
+priv fn append_attempt_status(mut buf: std.bytes.Bytes, a: carmack_blood.matchers.MatchAttempt) {
+    if !a.matched { return }
+    buf.push_byte(':')
+    buf.push_str(method_name(a.method))
+    if a.has_ed {
+        buf.push_str("-ED")
+        buf.push_u64(a.edit_dist)
+    }
+    if a.up_spacer.len() > 0u64 {
+        buf.push_str("-spUp")
+    }
+    if a.dn_spacer.len() > 0u64 {
+        buf.push_str("-spDown")
+    }
+}
+
+priv fn record_method_stats(
+    mut stats: Vec<BcMethodStats>,
+    slot: u64,
+    any_matched: bool,
+    is_amb: bool,
+    atts: [carmack_blood.matchers.MatchAttempt],
+) {
+    stats[slot].attempts += 1u64
+    if any_matched {
+        stats[slot].success += 1u64
+    } else {
+        stats[slot].fail += 1u64
+    }
+    if is_amb {
+        stats[slot].ambiguous += 1u64
+    }
+    for i in 0..atts.len() {
+        let a = atts[i]
+        if a.has_ed && a.edit_dist < 32u64 {
+            stats[slot].ed_counts[a.edit_dist] += 1u64
+        }
+        if a.up_spacer.len() > 0u64 || a.dn_spacer.len() > 0u64 {
+            stats[slot].spacer_present += 1u64
+        }
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_pos_key(key: [u8], bc_name: [u8]) -> bool {
+    if key.len() != bc_name.len() + 4u64 { return false }
+    for i in 0..bc_name.len() {
+        if key[i] != bc_name[i] { return false }
+    }
+    key[bc_name.len()] == '_'
+        && key[bc_name.len() + 1u64] == 'P'
+        && key[bc_name.len() + 2u64] == 'O'
+        && key[bc_name.len() + 3u64] == 'S'
+}
+
+priv fn write_annotated_header(
+    eng: RuntimeEngine,
+    header: [u8],
+    mut rs: ReadScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let n_bc = eng.spec.barcodes.len()
+    rs.tok_s.clear()
+    rs.tok_e.clear()
+    rs.pass_idx.clear()
+    rs.tag_ks.clear()
+    rs.tag_ke.clear()
+    rs.tag_vs.clear()
+    rs.tag_ve.clear()
+    rs.tag_bc_override.clear()
+    rs.tag_pos_override.clear()
+    for bi in 0..n_bc {
+        rs.bc_seen[bi] = false
+        rs.pos_seen[bi] = false
+    }
+
+    let pos: u64 = 0u64
+    let hlen = header.len()
+    while pos < hlen {
+        while pos < hlen && is_ascii_ws(header[pos]) { pos += 1u64 }
+        if pos >= hlen { break }
+        let s = pos
+        while pos < hlen && !is_ascii_ws(header[pos]) { pos += 1u64 }
+        rs.tok_s.push(s)
+        rs.tok_e.push(pos)
+    }
+
+    let has_rid = rs.tok_s.len() > 0u64
+    for ti in 1..rs.tok_s.len() {
+        let ts = rs.tok_s[ti]
+        let te = rs.tok_e[ti]
+        let eq_pos = std.bytes.find_byte(header, ts, te, '=')
+        if eq_pos < te {
+            let k = header[ts..eq_pos]
+            let found = -1i64
+            for ki in 0..rs.tag_ks.len() {
+                if bytes_eq(header[rs.tag_ks[ki]..rs.tag_ke[ki]], k) {
+                    found = ki.to_i64()
+                    break
+                }
+            }
+            if found >= 0i64 {
+                let fi = found.to_u64()
+                rs.tag_vs[fi] = eq_pos + 1u64
+                rs.tag_ve[fi] = te
+            } else {
+                rs.tag_ks.push(ts)
+                rs.tag_ke.push(eq_pos)
+                rs.tag_vs.push(eq_pos + 1u64)
+                rs.tag_ve.push(te)
+                rs.tag_bc_override.push(-1i64)
+                rs.tag_pos_override.push(-1i64)
+            }
+        } else {
+            rs.pass_idx.push(ti)
+        }
+    }
+
+    // Apply barcode and position overrides in insertion order matching Python dict.
+    for bi in 0..n_bc {
+        let bname: [u8] = eng.spec.barcodes[bi].name
+        for ki in 0..rs.tag_ks.len() {
+            let k = header[rs.tag_ks[ki]..rs.tag_ke[ki]]
+            if bytes_eq(k, bname) {
+                rs.tag_bc_override[ki] = bi.to_i64()
+                rs.bc_seen[bi] = true
+            } else if bytes_eq_pos_key(k, bname) {
+                rs.tag_pos_override[ki] = bi.to_i64()
+                rs.pos_seen[bi] = true
+            }
+        }
+    }
+
+    out.push_byte('@')
+    let emitted = false
+    if has_rid {
+        let rs0 = rs.tok_s[0]
+        let re0 = rs.tok_e[0]
+        if re0 > rs0 {
+            out.push_bytes(header[rs0..re0])
+            emitted = true
+        }
+    }
+    for pi in 0..rs.pass_idx.len() {
+        let ti = rs.pass_idx[pi]
+        let ps = rs.tok_s[ti]
+        let pe = rs.tok_e[ti]
+        if pe > ps {
+            if emitted { out.push_byte(' ') }
+            out.push_bytes(header[ps..pe])
+            emitted = true
+        }
+    }
+    for ki in 0..rs.tag_ks.len() {
+        if emitted { out.push_byte(' ') }
+        out.push_bytes(header[rs.tag_ks[ki]..rs.tag_ke[ki]])
+        out.push_byte('=')
+        let bco = rs.tag_bc_override[ki]
+        let pso = rs.tag_pos_override[ki]
+        if bco >= 0i64 {
+            let bi = bco.to_u64()
+            out.push_bytes(eng.spec.barcodes[bi].whitelist[rs.match_bc_idx[bi].to_u64()].view_of())
+        } else if pso >= 0i64 {
+            let bi = pso.to_u64()
+            out.push_u64(rs.match_start[bi])
+            out.push_byte(':')
+            out.push_u64(rs.match_end[bi])
+        } else {
+            out.push_bytes(header[rs.tag_vs[ki]..rs.tag_ve[ki]])
+        }
+        emitted = true
+    }
+    for bi in 0..n_bc {
+        if !rs.bc_seen[bi] {
+            if emitted { out.push_byte(' ') }
+            out.push_str(eng.spec.barcodes[bi].name)
+            out.push_byte('=')
+            out.push_bytes(eng.spec.barcodes[bi].whitelist[rs.match_bc_idx[bi].to_u64()].view_of())
+            emitted = true
+        }
+        if !rs.pos_seen[bi] {
+            if emitted { out.push_byte(' ') }
+            out.push_str(eng.spec.barcodes[bi].name)
+            out.push_str("_POS=")
+            out.push_u64(rs.match_start[bi])
+            out.push_byte(':')
+            out.push_u64(rs.match_end[bi])
+            emitted = true
+        }
+    }
+    out.push_byte('\n')
+}
+
+priv struct ChunkOut {
+    bc_all: Vec<u8>
+    bc_valid: Vec<u8>
+    r1_annotated: Vec<u8>
+    full_bc_bytes: Vec<u8>
+    full_bc_lens: Vec<u64>
+    total: u64
+    perfect: u64
+    corrok: u64
+    fail: u64
+    stats: Vec<BcMethodStats>
+}
+
+priv fn process_one_read(
+    eng: RuntimeEngine,
+    header: [u8],
+    seq: [u8],
+    qual: [u8],
+    mut rs: ReadScratch,
+    mut bc_all: std.bytes.Bytes,
+    mut bc_valid: std.bytes.Bytes,
+    mut r1_ann: std.bytes.Bytes,
+    mut full_bc_bytes: std.bytes.Bytes,
+    mut full_bc_lens: Vec<u64>,
+    mut stats: Vec<BcMethodStats>,
+) -> u8 {
+    let n_bc = eng.spec.barcodes.len()
+    let rlen = seq.len()
+
+    for bi in 0..n_bc {
+        rs.terminal[bi] = false
+        rs.matched[bi] = false
+        rs.ambiguous_at[bi] = 0u8
+        rs.succeeded_at[bi] = 0u8
+        rs.match_bc_idx[bi] = -1i64
+        rs.match_start[bi] = 0u64
+        rs.match_end[bi] = 0u64
+        rs.search_tracker[bi] = 0u64
+        rs.status_buf[bi].clear()
+        rs.status_buf[bi].push_str(eng.spec.barcodes[bi].name)
+    }
+
+    // Tier 1: EXACTMATCH
+    for bi in 0..n_bc {
+        let a = carmack_blood.matchers.match_fixed(eng.fixed[bi], seq)
+        let slot = bi * 3u64
+        stats[slot].attempts += 1u64
+        if a.matched {
+            stats[slot].success += 1u64
+            rs.terminal[bi] = true
+            rs.matched[bi] = true
+            rs.succeeded_at[bi] = carmack_blood.matchers.METHOD_EXACTMATCH
+            rs.match_bc_idx[bi] = a.bc_idx
+            rs.match_start[bi] = a.start
+            rs.match_end[bi] = a.end
+            rs.search_tracker[bi] = a.end
+            append_attempt_status(mut rs.status_buf[bi], a)
+        } else {
+            stats[slot].fail += 1u64
+        }
+    }
+
+    // Tier 2: KMERMATCH
+    for bi in 0..n_bc {
+        if rs.terminal[bi] { continue }
+        let pbi = eng.prev_bc[bi]
+        let s_idx: u64 = if pbi >= 0i64 { rs.search_tracker[pbi.to_u64()] } else { 0u64 }
+        if rlen <= eng.comp_len[bi] || s_idx >= rlen - eng.comp_len[bi] {
+            s_idx = 0u64
+        }
+        carmack_blood.matchers.match_kmer_into(eng.kmer[bi], seq, s_idx, mut rs.ms, mut rs.atts)
+        let slot = bi * 3u64 + 1u64
+        if rs.atts.len() == 1u64 && rs.atts[0].matched {
+            let a = rs.atts[0]
+            record_method_stats(mut stats, slot, true, false, rs.atts.view_of())
+            rs.terminal[bi] = true
+            rs.matched[bi] = true
+            rs.succeeded_at[bi] = carmack_blood.matchers.METHOD_KMERMATCH
+            rs.match_bc_idx[bi] = a.bc_idx
+            rs.match_start[bi] = a.start
+            rs.match_end[bi] = a.end
+            rs.search_tracker[bi] = a.end
+            append_attempt_status(mut rs.status_buf[bi], a)
+        } else {
+            let is_amb = rs.atts.len() > 1u64
+            let any_m = false
+            for ai in 0..rs.atts.len() {
+                if rs.atts[ai].matched { any_m = true }
+                append_attempt_status(mut rs.status_buf[bi], rs.atts[ai])
+            }
+            if is_amb {
+                rs.terminal[bi] = true
+                if rs.ambiguous_at[bi] == 0u8 {
+                    rs.ambiguous_at[bi] = carmack_blood.matchers.METHOD_KMERMATCH
+                }
+            }
+            record_method_stats(mut stats, slot, any_m, is_amb, rs.atts.view_of())
+        }
+    }
+
+    // Tier 3: ALIGNMATCH
+    if !eng.fast {
+        for bi in 0..n_bc {
+            if rs.terminal[bi] { continue }
+            let pbi = eng.prev_bc[bi]
+            let s_idx: u64 = if pbi >= 0i64 { rs.search_tracker[pbi.to_u64()] } else { 0u64 }
+            if rlen <= eng.comp_len[bi] || s_idx >= rlen - eng.comp_len[bi] {
+                s_idx = 0u64
+            }
+            carmack_blood.matchers.match_align_into(eng.align[bi], seq, s_idx, mut rs.ms, mut rs.atts)
+            let slot = bi * 3u64 + 2u64
+            if rs.atts.len() == 1u64 && rs.atts[0].matched {
+                let a = rs.atts[0]
+                record_method_stats(mut stats, slot, true, false, rs.atts.view_of())
+                rs.terminal[bi] = true
+                rs.matched[bi] = true
+                rs.succeeded_at[bi] = carmack_blood.matchers.METHOD_ALIGNMATCH
+                rs.match_bc_idx[bi] = a.bc_idx
+                rs.match_start[bi] = a.start
+                rs.match_end[bi] = a.end
+                rs.search_tracker[bi] = a.end
+                append_attempt_status(mut rs.status_buf[bi], a)
+            } else {
+                let is_amb = rs.atts.len() > 1u64
+                let any_m = false
+                for ai in 0..rs.atts.len() {
+                    if rs.atts[ai].matched { any_m = true }
+                    append_attempt_status(mut rs.status_buf[bi], rs.atts[ai])
+                }
+                if is_amb {
+                    rs.terminal[bi] = true
+                    if rs.ambiguous_at[bi] == 0u8 {
+                        rs.ambiguous_at[bi] = carmack_blood.matchers.METHOD_ALIGNMATCH
+                    }
+                }
+                record_method_stats(mut stats, slot, any_m, is_amb, rs.atts.view_of())
+            }
+        }
+    }
+
+    let all_matched = true
+    let all_exact = true
+    for bi in 0..n_bc {
+        if !rs.matched[bi] {
+            all_matched = false
+            all_exact = false
+            if rs.ambiguous_at[bi] != 0u8 {
+                rs.status_buf[bi].push_byte(':')
+                rs.status_buf[bi].push_str(method_name(rs.ambiguous_at[bi]))
+                rs.status_buf[bi].push_str("-AMBIG")
+            } else {
+                rs.status_buf[bi].push_str(":NOMATCH")
+            }
+        } else if rs.succeeded_at[bi] != carmack_blood.matchers.METHOD_EXACTMATCH {
+            all_exact = false
+        }
+    }
+
+    rs.line_buf.clear()
+    rs.line_buf.push_bytes(header)
+    if all_matched {
+        rs.full_bc_buf.clear()
+        for bi in 0..n_bc {
+            rs.full_bc_buf.push_bytes(eng.spec.barcodes[bi].whitelist[rs.match_bc_idx[bi].to_u64()].view_of())
+        }
+        if all_exact {
+            rs.line_buf.push_str("|SUCCESS:PERFECT:")
+        } else {
+            rs.line_buf.push_str("|SUCCESS:CORROK:")
+        }
+        rs.line_buf.push_bytes(rs.full_bc_buf.view_of())
+        full_bc_bytes.push_bytes(rs.full_bc_buf.view_of())
+        full_bc_lens.push(rs.full_bc_buf.len())
+    } else {
+        rs.line_buf.push_str("|FAIL")
+    }
+    for bi in 0..n_bc {
+        rs.line_buf.push_byte('|')
+        rs.line_buf.push_bytes(rs.status_buf[bi].view_of())
+    }
+    rs.line_buf.push_byte('\n')
+
+    bc_all.push_bytes(rs.line_buf.view_of())
+    if all_matched {
+        bc_valid.push_bytes(rs.line_buf.view_of())
+        write_annotated_header(eng, header, mut rs, mut r1_ann)
+        r1_ann.push_bytes(seq)
+        r1_ann.push_str("\n+\n")
+        r1_ann.push_bytes(qual)
+        r1_ann.push_byte('\n')
+        return if all_exact { 2u8 } else { 1u8 }
+    }
+    0u8
+}
+
+@derive(Copy, Eq)
+priv struct ReadSpan {
+    hdr_s: u64
+    hdr_e: u64
+    seq_s: u64
+    seq_e: u64
+    qual_s: u64
+    qual_e: u64
+}
+
+priv fn parse_complete_records(src: [u8], max_reads: u64, is_eof: bool, mut spans: Vec<ReadSpan>) -> u64 fails { std.Malformed } {
+    spans.clear()
+    let at: u64 = 0u64
+    let slen = src.len()
+    let count: u64 = 0u64
+    while count < max_reads && at < slen {
+        let rec_start = at
+        let l1_nl = std.bytes.find_byte(src, at, slen, '\n')
+        if l1_nl == slen {
+            if is_eof { fail std.Malformed { at: rec_start } }
+            return rec_start
+        }
+        let h_end = if l1_nl > at && src[l1_nl - 1u64] == '\r' { l1_nl - 1u64 } else { l1_nl }
+        at = l1_nl + 1u64
+
+        let s_start = at
+        let l2_nl = std.bytes.find_byte(src, at, slen, '\n')
+        if l2_nl == slen {
+            if is_eof { fail std.Malformed { at: rec_start } }
+            return rec_start
+        }
+        let s_end = if l2_nl > s_start && src[l2_nl - 1u64] == '\r' { l2_nl - 1u64 } else { l2_nl }
+        at = l2_nl + 1u64
+
+        let p_start = at
+        let l3_nl = std.bytes.find_byte(src, at, slen, '\n')
+        if l3_nl == slen {
+            if is_eof { fail std.Malformed { at: rec_start } }
+            return rec_start
+        }
+        at = l3_nl + 1u64
+
+        let q_start = at
+        let l4_nl = std.bytes.find_byte(src, at, slen, '\n')
+        let q_end: u64 = 0u64
+        if l4_nl == slen {
+            if !is_eof { return rec_start }
+            q_end = if slen > q_start && src[slen - 1u64] == '\r' { slen - 1u64 } else { slen }
+            at = slen
+        } else {
+            q_end = if l4_nl > q_start && src[l4_nl - 1u64] == '\r' { l4_nl - 1u64 } else { l4_nl }
+            at = l4_nl + 1u64
+        }
+
+        if h_end <= rec_start || src[rec_start] != '@' {
+            fail std.Malformed { at: rec_start }
+        }
+        if l3_nl <= p_start || src[p_start] != '+' {
+            fail std.Malformed { at: p_start }
+        }
+        spans.push(ReadSpan {
+            hdr_s: rec_start + 1u64,
+            hdr_e: h_end,
+            seq_s: s_start,
+            seq_e: s_end,
+            qual_s: q_start,
+            qual_e: q_end,
+        })
+        count += 1u64
+    }
+    at
+}
+
+priv fn process_subchunk(
+    eng: RuntimeEngine,
+    src: [u8],
+    spans: [ReadSpan],
+    lo: u64,
+    hi: u64,
+) -> ChunkOut {
+    let n_bc = eng.spec.barcodes.len()
+    let n = hi - lo
+    let rs = new_read_scratch(n_bc)
+    let bc_all = std.bytes.Bytes.with_capacity(n * 160u64 + 64u64)
+    let bc_valid = std.bytes.Bytes.with_capacity(n * 160u64 + 64u64)
+    let r1_ann = std.bytes.Bytes.with_capacity(n * 420u64 + 64u64)
+    let full_bc_bytes = std.bytes.Bytes.with_capacity(n * 32u64 + 32u64)
+    let full_bc_lens: Vec<u64> = Vec.with_capacity(n)
+    let stats: Vec<BcMethodStats> = Vec.with_capacity(n_bc * 3u64)
+    for _ in 0..(n_bc * 3u64) {
+        stats.push(new_bc_method_stats())
+    }
+    let perfect: u64 = 0u64
+    let corrok: u64 = 0u64
+    let fail_cnt: u64 = 0u64
+
+    for i in lo..hi {
+        let sp = spans[i]
+        let code = process_one_read(
+            eng,
+            src[sp.hdr_s..sp.hdr_e],
+            src[sp.seq_s..sp.seq_e],
+            src[sp.qual_s..sp.qual_e],
+            mut rs,
+            mut bc_all,
+            mut bc_valid,
+            mut r1_ann,
+            mut full_bc_bytes,
+            mut full_bc_lens,
+            mut stats,
+        )
+        if code == 2u8 {
+            perfect += 1u64
+        } else if code == 1u8 {
+            corrok += 1u64
+        } else {
+            fail_cnt += 1u64
+        }
+    }
+
+    ChunkOut {
+        bc_all: std.bytes.Bytes.into_vec(move bc_all),
+        bc_valid: std.bytes.Bytes.into_vec(move bc_valid),
+        r1_annotated: std.bytes.Bytes.into_vec(move r1_ann),
+        full_bc_bytes: std.bytes.Bytes.into_vec(move full_bc_bytes),
+        full_bc_lens: full_bc_lens,
+        total: n,
+        perfect: perfect,
+        corrok: corrok,
+        fail: fail_cnt,
+        stats: stats,
+    }
+}
+
+priv fn record_full_barcodes(mut counts: Map<Vec<u8>, u64>, data: [u8], lens: [u64]) {
+    let off: u64 = 0u64
+    for i in 0..lens.len() {
+        let blen = lens[i]
+        let key_slice = data[off..(off + blen)]
+        off += blen
+        match counts.index_of_slice_opt(key_slice) {
+            .Some(idx) => {
+                let vals = counts.values_view()
+                let prev = vals[idx]
+                counts.insert(key_slice.to_vec(), prev + 1u64)
+            }
+            .None => {
+                counts.insert(key_slice.to_vec(), 1u64)
+            }
+        }
+    }
+}
+
+priv fn build_summary_json(
+    eng: RuntimeEngine,
+    total_reads: u64,
+    perfect: u64,
+    corrok: u64,
+    fail_cnt: u64,
+    stats: [BcMethodStats],
+    full_counts: Map<Vec<u8>, u64>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"total_reads\":")
+    out.push_u64(total_reads)
+    out.push_str(",\"perfect\":")
+    out.push_u64(perfect)
+    out.push_str(",\"corrok\":")
+    out.push_u64(corrok)
+    out.push_str(",\"fail\":")
+    out.push_u64(fail_cnt)
+    out.push_str(",\"per_barcode\":[")
+
+    let n_bc = eng.spec.barcodes.len()
+    let n_methods: u64 = if eng.fast { 2u64 } else { 3u64 }
+    let first_pb = true
+    for bi in 0..n_bc {
+        for mi in 0..n_methods {
+            let slot = bi * 3u64 + mi
+            let s = stats[slot]
+            if s.attempts == 0u64 { continue }
+            if !first_pb { out.push_byte(',') }
+            first_pb = false
+            out.push_str("{\"bc_name\":")
+            std.json.push_str_with(mut out, eng.spec.barcodes[bi].name, std.json.PutStrOptions {})
+            out.push_str(",\"method\":")
+            std.json.push_str_with(mut out, method_name((mi + 1u64).to_u8()), std.json.PutStrOptions {})
+            out.push_str(",\"attempts\":")
+            out.push_u64(s.attempts)
+            out.push_str(",\"success\":")
+            out.push_u64(s.success)
+            out.push_str(",\"fail\":")
+            out.push_u64(s.fail)
+            out.push_str(",\"reads_w_ambiguous_match\":")
+            out.push_u64(s.ambiguous)
+            out.push_str(",\"spacer_present\":")
+            out.push_u64(s.spacer_present)
+            out.push_str(",\"edit_distance_dist\":{")
+            let first_ed = true
+            for e in 0..32 {
+                if s.ed_counts[e] > 0u64 {
+                    if !first_ed { out.push_byte(',') }
+                    first_ed = false
+                    out.push_byte('"')
+                    out.push_u64(e)
+                    out.push_str("\":")
+                    out.push_u64(s.ed_counts[e])
+                }
+            }
+            out.push_str("}}")
+        }
+    }
+    out.push_str("],\"full_barcode_counts\":[")
+    let first_fc = true
+    let keys = full_counts.keys_view()
+    let vals = full_counts.values_view()
+    for i in 0..keys.len() {
+        if !first_fc { out.push_byte(',') }
+        first_fc = false
+        out.push_str("[\"")
+        out.push_bytes(keys[i].view_of())
+        out.push_str("\",")
+        out.push_u64(vals[i])
+        out.push_byte(']')
+    }
+    out.push_str("]}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Show)
+struct ShortRead { length: u64, seed: u64 }
+
+priv fn run_one_chunk(
+    eng: RuntimeEngine,
+    cfg: ExtractConfig,
+    is_eof: bool,
+    mut in_buf: std.bytes.Bytes,
+    mut spans: Vec<ReadSpan>,
+    fd_all: std.os.Fd,
+    fd_valid: std.os.Fd,
+    fd_ann: std.os.Fd,
+    mut total_stats: Vec<BcMethodStats>,
+    mut full_counts: Map<Vec<u8>, u64>,
+    mut total_reads: u64,
+    mut perfect: u64,
+    mut corrok: u64,
+    mut fail_cnt: u64,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, ShortRead } {
+    let consumed = parse_complete_records(in_buf.view_of(), cfg.chunk_reads, is_eof, mut spans)?
+    if spans.len() == 0u64 {
+        return false
+    }
+
+    // Exact matches skip seeding. Otherwise Python rejects a short read before
+    // the k-mer search, even if its component would have no candidates.
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let length = span.seq_e - span.seq_s
+        if length < eng.spec.kmer_size {
+            let seq = in_buf.view_range(span.seq_s, span.seq_e)
+            for bi in 0..eng.fixed.len() {
+                if !carmack_blood.matchers.match_fixed(eng.fixed[bi], seq).matched {
+                    fail ShortRead { length: length, seed: eng.spec.kmer_size }
+                }
+            }
+        }
+    }
+    let n_reads = spans.len()
+    let threads = if cfg.threads == 0u64 { 1u64 } else { cfg.threads }
+    if threads <= 1u64 || n_reads < 128u64 {
+        let co = process_subchunk(eng, in_buf.view_of(), spans.view_of(), 0u64, n_reads)
+        if co.bc_all.len() > 0u64 { std.sys.Fs.write_all(fd_all, co.bc_all.view_of())? }
+        if co.bc_valid.len() > 0u64 { std.sys.Fs.write_all(fd_valid, co.bc_valid.view_of())? }
+        if co.r1_annotated.len() > 0u64 { std.sys.Fs.write_all(fd_ann, co.r1_annotated.view_of())? }
+        total_reads += co.total
+        perfect += co.perfect
+        corrok += co.corrok
+        fail_cnt += co.fail
+        merge_stats(mut total_stats, co.stats.view_of())
+        record_full_barcodes(mut full_counts, co.full_bc_bytes.view_of(), co.full_bc_lens.view_of())
+    } else {
+        let sub_size = (n_reads + threads * 2u64 - 1u64) / (threads * 2u64)
+        if sub_size < 64u64 { sub_size = 64u64 }
+        let n_subs = (n_reads + sub_size - 1u64) / sub_size
+        let eng_ref = eng
+        let src_ref = in_buf.view_of()
+        let spans_view = spans.view_of()
+        let results = std.tasks.for_n_bounded(n_subs, threads) { si =>
+            let lo = si * sub_size
+            let hi = lo + sub_size
+            if hi > n_reads { hi = n_reads }
+            process_subchunk(eng_ref, src_ref, spans_view, lo, hi)
+        }
+        for ri in 0..results.len() {
+            let co = results[ri]
+            if co.bc_all.len() > 0u64 { std.sys.Fs.write_all(fd_all, co.bc_all.view_of())? }
+            if co.bc_valid.len() > 0u64 { std.sys.Fs.write_all(fd_valid, co.bc_valid.view_of())? }
+            if co.r1_annotated.len() > 0u64 { std.sys.Fs.write_all(fd_ann, co.r1_annotated.view_of())? }
+            total_reads += co.total
+            perfect += co.perfect
+            corrok += co.corrok
+            fail_cnt += co.fail
+            merge_stats(mut total_stats, co.stats.view_of())
+            record_full_barcodes(mut full_counts, co.full_bc_bytes.view_of(), co.full_bc_lens.view_of())
+        }
+    }
+    in_buf.consume(consumed)
+    true
+}
+
+priv fn run_extract_barcodes(cfg: ExtractConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed, ShortRead } {
+    let spec_bytes = std.sys.Fs.read_regular_bounded(cfg.spec_path, 67108864u64)?
+    let spec = carmack_blood.spec.load_spec_bytes(spec_bytes.view_of())?
+    let eng = build_engine(move spec, cfg.fast)
+
+    let out_how = if cfg.fifo { std.sys.OpenHow.WriteOnly } else { std.sys.OpenHow.ReadWriteCreateTrunc }
+    let fd_all = std.sys.Fs.open(cfg.out_all_path, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_all)
+    let fd_valid = std.sys.Fs.open(cfg.out_valid_path, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_valid)
+    let fd_ann = std.sys.Fs.open(cfg.out_annotated_path, out_how)?
+    defer std.sys.Fs.close_quiet(move fd_ann)
+
+    let in_buf = std.bytes.Bytes.with_capacity(8388608u64)
+    let spans: Vec<ReadSpan> = Vec.with_capacity(cfg.chunk_reads)
+    let n_bc = eng.spec.barcodes.len()
+    let total_stats: Vec<BcMethodStats> = Vec.with_capacity(n_bc * 3u64)
+    for _ in 0..(n_bc * 3u64) {
+        total_stats.push(new_bc_method_stats())
+    }
+    let full_counts: Map<Vec<u8>, u64> = Map.new()
+    let total_reads: u64 = 0u64
+    let perfect: u64 = 0u64
+    let corrok: u64 = 0u64
+    let fail_cnt: u64 = 0u64
+    let is_eof = false
+
+    let min_buf_bytes = cfg.chunk_reads * 256u64
+    if min_buf_bytes < 524288u64 { min_buf_bytes = 524288u64 }
+
+    if cfg.input_path == "-" {
+        while true {
+            while !is_eof && in_buf.len() < min_buf_bytes {
+                let n_read = std.sys.Stdio.read_in(mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+            if in_buf.len() == 0u64 { break }
+            let progressed = run_one_chunk(
+                eng, cfg, is_eof, mut in_buf, mut spans, fd_all, fd_valid, fd_ann,
+                mut total_stats, mut full_counts, mut total_reads, mut perfect, mut corrok, mut fail_cnt,
+            )?
+            if !progressed {
+                if is_eof { break }
+                let n_read = std.sys.Stdio.read_in(mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+        }
+    } else {
+        let fd_in = std.sys.Fs.open(cfg.input_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd_in)
+        while true {
+            while !is_eof && in_buf.len() < min_buf_bytes {
+                let n_read = std.sys.Fs.read_some(fd_in, mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+            if in_buf.len() == 0u64 { break }
+            let progressed = run_one_chunk(
+                eng, cfg, is_eof, mut in_buf, mut spans, fd_all, fd_valid, fd_ann,
+                mut total_stats, mut full_counts, mut total_reads, mut perfect, mut corrok, mut fail_cnt,
+            )?
+            if !progressed {
+                if is_eof { break }
+                let n_read = std.sys.Fs.read_some(fd_in, mut in_buf)?
+                if n_read == 0u64 { is_eof = true }
+            }
+        }
+    }
+
+    let summary_json = build_summary_json(eng, total_reads, perfect, corrok, fail_cnt, total_stats.view_of(), full_counts)
+    std.sys.Fs.write_atomic(cfg.summary_path, summary_json.view_of())?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0u64 || args[0] != "extract-barcodes" {
+            std.sys.Stdio.eprintln("usage: carmack-blood extract-barcodes --spec SPEC.json --input IN.fastq|- --out-all PATH --out-valid PATH --out-annotated PATH --summary PATH [--fast] [--fifo] [--threads N] [--chunk-reads N]")
+            return 2u8
+        }
+        let cfg = ExtractConfig {
+            spec_path: "",
+            input_path: "",
+            out_all_path: "",
+            out_valid_path: "",
+            out_annotated_path: "",
+            summary_path: "",
+            fast: false,
+            fifo: false,
+            threads: 1u64,
+            chunk_reads: 8192u64,
+        }
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--spec" && i + 1u64 < args.len() {
+                cfg.spec_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--input" && i + 1u64 < args.len() {
+                cfg.input_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--out-all" && i + 1u64 < args.len() {
+                cfg.out_all_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--out-valid" && i + 1u64 < args.len() {
+                cfg.out_valid_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--out-annotated" && i + 1u64 < args.len() {
+                cfg.out_annotated_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--summary" && i + 1u64 < args.len() {
+                cfg.summary_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--threads" && i + 1u64 < args.len() {
+                cfg.threads = std.num.parse_u64(args[i + 1u64]) ?? 1u64
+                if cfg.threads == 0u64 { cfg.threads = 1u64 }
+                i += 2u64
+            } else if a == "--chunk-reads" && i + 1u64 < args.len() {
+                cfg.chunk_reads = std.num.parse_u64(args[i + 1u64]) ?? 8192u64
+                if cfg.chunk_reads == 0u64 { cfg.chunk_reads = 8192u64 }
+                i += 2u64
+            } else if a == "--fast" {
+                cfg.fast = true
+                i += 1u64
+            } else if a == "--fifo" {
+                cfg.fifo = true
+                i += 1u64
+            } else {
+                std.sys.Stdio.eprintln("unknown arg: $a")
+                return 2u8
+            }
+        }
+        if cfg.spec_path.len() == 0u64
+            || cfg.input_path.len() == 0u64
+            || cfg.out_all_path.len() == 0u64
+            || cfg.out_valid_path.len() == 0u64
+            || cfg.out_annotated_path.len() == 0u64
+            || cfg.summary_path.len() == 0u64
+        {
+            std.sys.Stdio.eprintln("missing required path argument")
+            return 2u8
+        }
+        let rc = run_extract_barcodes(cfg) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("io error")
+                return 1u8
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bad spec json")
+                return 1u8
+            }
+            ShortRead { length, seed } => {
+                std.sys.Stdio.eprintln("Read segment too short for k-mer matching: read length $length, k=$seed")
+                return 3u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("malformed fastq")
+                return 1u8
+            }
+        }
+        rc
+    }
+}

@@ -24,3 +24,8 @@ docs go is in `docs/development.md` ("Documentation").
   `ReadAnnotation.parse` and run the read-preparer and golden tests.
 - Keep CLI help and version independent of plotting and cell calling imports.
   Run the fresh-interpreter checks in `tests/test_cli.py` when changing dispatch.
+
+For changes to barcode extraction, follow the native and Python checks in
+[docs/development.md](docs/development.md#native-barcode-extraction). Run the native tests
+with a built executable and check the skip count. Never regenerate expected outputs for
+a performance change.

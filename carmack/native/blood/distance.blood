@@ -1,0 +1,546 @@
+namespace carmack_blood.distance
+
+// ASCII byte constants
+pub const BASE_A: u8 = 65u8
+pub const BASE_C: u8 = 67u8
+pub const BASE_G: u8 = 71u8
+pub const BASE_T: u8 = 84u8
+pub const BASE_N: u8 = 78u8
+
+@derive(Copy, Eq)
+pub struct BestWindowResult {
+    is_valid: bool
+    start: u64
+    end: u64
+    edit_dist: u64
+}
+
+pub fn is_pure_acgt(seq: [u8]) -> bool {
+    for i in 0..seq.len() {
+        let b = seq[i]
+        if b != BASE_A && b != BASE_C && b != BASE_G && b != BASE_T {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_acgtn(seq: [u8]) -> bool {
+    for i in 0..seq.len() {
+        let b = seq[i]
+        if b != BASE_A && b != BASE_C && b != BASE_G && b != BASE_T && b != BASE_N {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+pub fn base_code(b: u8) -> u64 {
+    if b == BASE_A { return 0u64 }
+    if b == BASE_C { return 1u64 }
+    if b == BASE_G { return 2u64 }
+    if b == BASE_T { return 3u64 }
+    4u64
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn has_byte(seq: [u8], target: u8) -> bool {
+    for i in 0..seq.len() {
+        if seq[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub struct MyersMasks {
+    m: [u64; 5]
+    pattern_len: u64
+}
+
+pub fn precompute_myers_masks(pattern: [u8]) -> MyersMasks {
+    let m: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let plen = pattern.len()
+    for idx in 0..plen {
+        let c = base_code(pattern[idx])
+        if c < 4u64 {
+            m[c] = m[c] | (1u64 << idx)
+        }
+    }
+    MyersMasks { m: m, pattern_len: plen }
+}
+
+// Myers (1999) bit-parallel semi-global Levenshtein substring pre-filter (pure ACGT).
+@overflow(wrap)
+pub fn has_bounded_substring_match_myers(
+    text: [u8],
+    masks: MyersMasks,
+    max_errors: u64,
+) -> bool {
+    let plen = masks.pattern_len
+    if plen <= max_errors {
+        return true
+    }
+    if text.len() == 0u64 {
+        return false
+    }
+    let all_ones: u64 = if plen == 64u64 { std.u64.MAX } else { (1u64 << plen) - 1u64 }
+    let pv: u64 = all_ones
+    let mv: u64 = 0u64
+    let score: u64 = plen
+    let high_bit: u64 = 1u64 << (plen - 1u64)
+
+    for i in 0..text.len() {
+        let c = base_code(text[i])
+        let eq = masks.m[c]
+        let xv = eq | mv
+        let xh = (((eq & pv) + pv) ^ pv) | eq
+        let ph = mv | ((0u64 - 1u64 ^ (xh | pv)) & all_ones)
+        let mh = pv & xh
+        if (ph & high_bit) != 0u64 {
+            score = score + 1u64
+        } else if (mh & high_bit) != 0u64 {
+            score = score - 1u64
+            if score <= max_errors {
+                return true
+            }
+        }
+        let ph2 = (ph << 1u64) & all_ones
+        let mh2 = (mh << 1u64) & all_ones
+        pv = mh2 | ((0u64 - 1u64 ^ (xv | ph2)) & all_ones)
+        mv = ph2 & xv
+    }
+    score <= max_errors
+}
+
+// Exact Myers (1999) bit-parallel global Levenshtein distance with symmetric 'N' wildcard.
+// Requires min(seq1.len(), seq2.len()) <= 64 (true for all barcodes/TGIDX <= 64bp).
+@overflow(wrap)
+pub fn edit_distance_myers(seq1: [u8], seq2: [u8]) -> u64 {
+    if bytes_eq(seq1, seq2) {
+        return 0u64
+    }
+    let m0 = seq1.len()
+    let n0 = seq2.len()
+    if m0 == 0u64 { return n0 }
+    if n0 == 0u64 { return m0 }
+
+    let swapped = m0 > n0
+    let p: [u8] = if swapped { seq2 } else { seq1 }
+    let t: [u8] = if swapped { seq1 } else { seq2 }
+    let m = p.len()
+    let all_ones: u64 = if m == 64u64 { std.u64.MAX } else { (1u64 << m) - 1u64 }
+
+    let peq: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let wild: u64 = 0u64
+    for idx in 0..m {
+        let bit = 1u64 << idx
+        let b = p[idx]
+        if b == BASE_N {
+            wild = wild | bit
+        } else {
+            let c = base_code(b)
+            peq[c] = peq[c] | bit
+        }
+    }
+    if wild != 0u64 {
+        peq[0] = peq[0] | wild
+        peq[1] = peq[1] | wild
+        peq[2] = peq[2] | wild
+        peq[3] = peq[3] | wild
+        peq[4] = all_ones
+    } else {
+        peq[4] = all_ones
+    }
+
+    let pv = all_ones
+    let mv: u64 = 0u64
+    let score = m
+    let high_bit: u64 = 1u64 << (m - 1u64)
+
+    for i in 0..t.len() {
+        let b = t[i]
+        let eq = if b == BASE_N {
+            all_ones
+        } else {
+            let c = base_code(b)
+            if c < 4u64 { peq[c] } else { wild }
+        }
+        let xv = eq | mv
+        let xh = (((eq & pv) + pv) ^ pv) | eq
+        let ph = mv | ((0u64 - 1u64 ^ (xh | pv)) & all_ones)
+        let mh = pv & xh
+        if (ph & high_bit) != 0u64 {
+            score = score + 1u64
+        } else if (mh & high_bit) != 0u64 {
+            score = score - 1u64
+        }
+        let ph2 = ((ph << 1u64) | 1u64) & all_ones
+        let mh2 = (mh << 1u64) & all_ones
+        pv = mh2 | ((0u64 - 1u64 ^ (xv | ph2)) & all_ones)
+        mv = ph2 & xv
+    }
+    score
+}
+
+// Fast exact bounded Levenshtein distance with symmetric 'N' wildcard.
+// Returns exact d if d <= max_errors, else max_errors + 1.
+pub fn bounded_edit_distance(seq1: [u8], seq2: [u8], max_errors: u64) -> u64 {
+    let m = seq1.len()
+    let n = seq2.len()
+    let diff = if m >= n { m - n } else { n - m }
+    if diff > max_errors {
+        return max_errors + 1u64
+    }
+    if bytes_eq(seq1, seq2) {
+        return 0u64
+    }
+
+    let has_wild = has_byte(seq1, BASE_N) || has_byte(seq2, BASE_N)
+    if max_errors == 0u64 {
+        if !has_wild {
+            return 1u64
+        }
+        for i in 0..m {
+            let a = seq1[i]
+            let b = seq2[i]
+            if a != b && a != BASE_N && b != BASE_N {
+                return 1u64
+            }
+        }
+        return 0u64
+    }
+
+    if max_errors == 1u64 {
+        if m == n {
+            let mm: u64 = 0u64
+            if !has_wild {
+                for i in 0..m {
+                    if seq1[i] != seq2[i] {
+                        mm += 1u64
+                        if mm > 1u64 {
+                            return 2u64
+                        }
+                    }
+                }
+                return mm
+            }
+            for i in 0..m {
+                let a = seq1[i]
+                let b = seq2[i]
+                if a != b && a != BASE_N && b != BASE_N {
+                    mm += 1u64
+                    if mm > 1u64 {
+                        return 2u64
+                    }
+                }
+            }
+            return mm
+        }
+
+        // |m - n| == 1: d(short, long) <= 1 iff prefix_matches + suffix_matches >= short.len()
+        let short_s: [u8] = if m < n { seq1 } else { seq2 }
+        let long_s: [u8] = if m < n { seq2 } else { seq1 }
+        let slen = short_s.len()
+        let pref: u64 = 0u64
+        if !has_wild {
+            while pref < slen && short_s[pref] == long_s[pref] {
+                pref += 1u64
+            }
+            let suff: u64 = 0u64
+            while suff < slen - pref && short_s[slen - 1u64 - suff] == long_s[slen - suff] {
+                suff += 1u64
+            }
+            if pref + suff >= slen { return 1u64 } else { return 2u64 }
+        }
+        while pref < slen {
+            let a = short_s[pref]
+            let b = long_s[pref]
+            if a != b && a != BASE_N && b != BASE_N {
+                break
+            }
+            pref += 1u64
+        }
+        let suff: u64 = 0u64
+        while suff < slen - pref {
+            let a = short_s[slen - 1u64 - suff]
+            let b = long_s[slen - suff]
+            if a != b && a != BASE_N && b != BASE_N {
+                break
+            }
+            suff += 1u64
+        }
+        if pref + suff >= slen { return 1u64 } else { return 2u64 }
+    }
+
+    let d = edit_distance_myers(seq1, seq2)
+    if d <= max_errors { d } else { max_errors + 1u64 }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn abs_diff_i64(a: i64, b: i64) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+// Exact match for carmack.barcode.matchers.matcher_base.best_window
+// Optimized:
+//   - For max_errors >= 2 with entry.len() <= 64: precomputes entry Myers bitmasks ONCE
+//     and runs ONE Myers pass per `start` covering all `win_len` in min_len..=max_len_at_start
+//     (4-5x fewer DP steps with 0 mathematical approximation).
+//   - Uses direct `best_dist` upper-bound pruning once a valid match is found.
+@overflow(wrap)
+pub fn best_window(
+    read: [u8],
+    entry: [u8],
+    expected_start: i64,
+    max_errors: u64,
+    lower_bound: u64,
+) -> BestWindowResult {
+    let rlen = read.len()
+    if rlen == 0u64 {
+        return BestWindowResult { is_valid: false, start: 0u64, end: 0u64, edit_dist: max_errors + 1u64 }
+    }
+    let elen = entry.len()
+    let me_i = max_errors.to_i64()
+    let min_s_i = expected_start - me_i
+    let max_s_i = expected_start + me_i
+    let lb_i = lower_bound.to_i64()
+    let min_start_i = if min_s_i > lb_i { min_s_i } else { lb_i }
+    if min_start_i < 0i64 { min_start_i = 0i64 }
+    let rlast_i = (rlen - 1u64).to_i64()
+    let max_start_i = if max_s_i < rlast_i { max_s_i } else { rlast_i }
+    if min_start_i > max_start_i {
+        return BestWindowResult { is_valid: false, start: 0u64, end: 0u64, edit_dist: max_errors + 1u64 }
+    }
+    let min_start = min_start_i.to_u64()
+    let max_start = max_start_i.to_u64()
+
+    let min_len: u64 = if elen > max_errors { elen - max_errors } else { 1u64 }
+    let max_len: u64 = if elen + max_errors < rlen { elen + max_errors } else { rlen }
+
+    let best_dist = max_errors + 1u64
+    let has_best = false
+    let br_d: u64 = 0u64
+    let br_l: u64 = 0u64
+    let br_s: u64 = 0u64
+    let b_start: u64 = 0u64
+    let b_end: u64 = 0u64
+
+    // Fast 1-pass-per-start Myers sweep when max_errors >= 2 and entry fits in 64 bits
+    if max_errors >= 2u64 && elen > 0u64 && elen <= 64u64 {
+        let all_ones: u64 = if elen == 64u64 { std.u64.MAX } else { (1u64 << elen) - 1u64 }
+        let high_bit: u64 = 1u64 << (elen - 1u64)
+        let peq: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+        let wild: u64 = 0u64
+        for idx in 0..elen {
+            let bit = 1u64 << idx
+            let b = entry[idx]
+            if b == BASE_N {
+                wild = wild | bit
+            } else {
+                let c = base_code(b)
+                if c < 4u64 {
+                    peq[c] = peq[c] | bit
+                }
+            }
+        }
+        if wild != 0u64 {
+            peq[0] = peq[0] | wild
+            peq[1] = peq[1] | wild
+            peq[2] = peq[2] | wild
+            peq[3] = peq[3] | wild
+        }
+        peq[4] = all_ones
+
+        for start in min_start..=max_start {
+            let rem = rlen - start
+            let max_len_at_start = if max_len < rem { max_len } else { rem }
+            if max_len_at_start < min_len {
+                continue
+            }
+            let pv = all_ones
+            let mv: u64 = 0u64
+            let score = elen
+            let r_s = abs_diff_i64(start.to_i64(), expected_start)
+
+            for step in 0..max_len_at_start {
+                let b = read[start + step]
+                let eq = if b == BASE_N {
+                    all_ones
+                } else {
+                    let c = base_code(b)
+                    if c < 4u64 { peq[c] } else { wild }
+                }
+                let xv = eq | mv
+                let xh = (((eq & pv) + pv) ^ pv) | eq
+                let ph = mv | ((0u64 - 1u64 ^ (xh | pv)) & all_ones)
+                let mh = pv & xh
+                if (ph & high_bit) != 0u64 {
+                    score = score + 1u64
+                } else if (mh & high_bit) != 0u64 {
+                    score = score - 1u64
+                }
+                let ph2 = ((ph << 1u64) | 1u64) & all_ones
+                let mh2 = (mh << 1u64) & all_ones
+                pv = mh2 | ((0u64 - 1u64 ^ (xv | ph2)) & all_ones)
+                mv = ph2 & xv
+
+                let win_len = step + 1u64
+                if win_len >= min_len {
+                    let dist = score
+                    if dist < best_dist {
+                        best_dist = dist
+                    }
+                    if dist <= max_errors {
+                        if dist == 0u64 {
+                            return BestWindowResult {
+                                is_valid: true,
+                                start: start,
+                                end: start + win_len,
+                                edit_dist: 0u64,
+                            }
+                        }
+                        let r_l = abs_diff_u64(win_len, elen)
+                        let better = !has_best
+                            || dist < br_d
+                            || (dist == br_d && r_l < br_l)
+                            || (dist == br_d && r_l == br_l && r_s < br_s)
+                        if better {
+                            has_best = true
+                            br_d = dist
+                            br_l = r_l
+                            br_s = r_s
+                            b_start = start
+                            b_end = start + win_len
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_best {
+            return BestWindowResult { is_valid: true, start: b_start, end: b_end, edit_dist: br_d }
+        } else {
+            return BestWindowResult { is_valid: false, start: 0u64, end: 0u64, edit_dist: best_dist }
+        }
+    }
+
+    // Ultra-fast inline path for max_errors <= 1 (carmack_custom_seq_1_0 barcodes & TGIDX)
+    let entry_has_n = has_byte(entry, BASE_N)
+    for start in min_start..=max_start {
+        let rem = rlen - start
+        let max_len_at_start = if max_len < rem { max_len } else { rem }
+        if max_len_at_start < min_len {
+            continue
+        }
+        let r_s = abs_diff_i64(start.to_i64(), expected_start)
+        for win_len in min_len..=max_len_at_start {
+            let ldiff = abs_diff_u64(win_len, elen)
+            // Cannot beat an already-found valid window whose distance is strictly less than ldiff
+            if has_best && ldiff > br_d {
+                continue
+            }
+            let dist: u64 = if max_errors == 1u64 && !entry_has_n {
+                if win_len == elen {
+                    let mm: u64 = 0u64
+                    for k in 0..elen {
+                        let a = read[start + k]
+                        let b = entry[k]
+                        if a != b && a != BASE_N {
+                            mm += 1u64
+                            if mm > 1u64 {
+                                mm = 2u64
+                                break
+                            }
+                        }
+                    }
+                    mm
+                } else if win_len < elen {
+                    // short = read[start..start+win_len], long = entry
+                    let pref: u64 = 0u64
+                    while pref < win_len {
+                        let a = read[start + pref]
+                        let b = entry[pref]
+                        if a != b && a != BASE_N { break }
+                        pref += 1u64
+                    }
+                    let suff: u64 = 0u64
+                    while suff < win_len - pref {
+                        let a = read[start + win_len - 1u64 - suff]
+                        let b = entry[win_len - suff]
+                        if a != b && a != BASE_N { break }
+                        suff += 1u64
+                    }
+                    if pref + suff >= win_len { 1u64 } else { 2u64 }
+                } else {
+                    // short = entry, long = read[start..start+win_len]
+                    let pref: u64 = 0u64
+                    while pref < elen {
+                        let a = entry[pref]
+                        let b = read[start + pref]
+                        if a != b && b != BASE_N { break }
+                        pref += 1u64
+                    }
+                    let suff: u64 = 0u64
+                    while suff < elen - pref {
+                        let a = entry[elen - 1u64 - suff]
+                        let b = read[start + elen - suff]
+                        if a != b && b != BASE_N { break }
+                        suff += 1u64
+                    }
+                    if pref + suff >= elen { 1u64 } else { 2u64 }
+                }
+            } else {
+                bounded_edit_distance(read[start..(start + win_len)], entry, max_errors)
+            }
+
+            if dist < best_dist {
+                best_dist = dist
+            }
+            if dist > max_errors {
+                continue
+            }
+            if dist == 0u64 {
+                return BestWindowResult {
+                    is_valid: true,
+                    start: start,
+                    end: start + win_len,
+                    edit_dist: 0u64,
+                }
+            }
+            let better = !has_best
+                || dist < br_d
+                || (dist == br_d && ldiff < br_l)
+                || (dist == br_d && ldiff == br_l && r_s < br_s)
+            if better {
+                has_best = true
+                br_d = dist
+                br_l = ldiff
+                br_s = r_s
+                b_start = start
+                b_end = start + win_len
+            }
+        }
+    }
+
+    if has_best {
+        BestWindowResult { is_valid: true, start: b_start, end: b_end, edit_dist: br_d }
+    } else {
+        BestWindowResult { is_valid: false, start: 0u64, end: 0u64, edit_dist: best_dist }
+    }
+}
