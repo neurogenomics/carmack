@@ -33,3 +33,7 @@ header paths as described in the UMI extraction section of the development guide
 
 Target assignment shares the annotation stream with UMI extraction. Test both native and
 Python paths when changing the stream. See the target assignment notes in the development guide.
+
+For paired preparation, verify both read streams and all five output streams. Follow
+the native paired preparation section of the development guide. Keep Python pool
+lifecycle tests on the general driver even when the native path is available.

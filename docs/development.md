@@ -157,3 +157,17 @@ the staged output is discarded and the input is processed again in Python.
 Python writes all reports. Test both paths with
 `python -m pytest tests/test_target_assigner.py tests/test_umi_extractor.py`
 and the full golden suite. The pool harness explicitly exercises Python.
+
+## Native paired preparation
+
+The image sets `CARMACK_NATIVE_PREPARE_BIN` to the same executable. Set this variable to
+`0` to use the Python pool, or to the local build path when testing a source checkout.
+The native path takes paired gzip streams with a single target, a homopolymer after the
+UMI and a fixed-length flank after the target. Python supplies the layout and writes the
+reports. Other layouts use the general driver. Unusual annotations and failed mate searches
+are replayed in an isolated directory with Python for its normal parsing and errors.
+
+The paired stream uses POSIX descriptors under `/dev/fd`, two gzip readers and five
+compressors. A missing mate or an unsuccessful compression process must leave existing
+FASTQs intact. Run `python -m pytest tests/test_read_preparer.py` and the golden suite
+with the native path set and with all four native variables set to `0`.
