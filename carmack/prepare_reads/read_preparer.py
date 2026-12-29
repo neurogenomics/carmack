@@ -543,6 +543,12 @@ def prepare_read_batch(
     return outcomes, counts
 
 
+def _mate_id(header: str) -> str:
+    # Workers parse the annotations. Pairing only needs the first whitespace token.
+    parts = header.split(None, 1)
+    return parts[0] if parts else ""
+
+
 def iter_paired_reads(r1_reads: Iterable[Read], r2_reads: Iterable[Read]) -> Iterator[ReadPair]:
     """Lazily pair a thinned R1 read stream against the full R2 stream it was cut from.
 
@@ -581,11 +587,11 @@ def iter_paired_reads(r1_reads: Iterable[Read], r2_reads: Iterable[Read]) -> Ite
     last_r2_id: str | None = None
 
     for r1_read in r1_reads:
-        r1_id = ReadAnnotation.parse(r1_read[0]).read_id
+        r1_id = _mate_id(r1_read[0])
 
         partner: Read | None = None
         for r2_read in r2_iter:
-            last_r2_id = ReadAnnotation.parse(r2_read[0]).read_id
+            last_r2_id = _mate_id(r2_read[0])
             if last_r2_id == r1_id:
                 partner = r2_read
                 break
