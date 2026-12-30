@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use carmack, please cite it as below."
+title: "carmack"
+type: software
+abstract: "Single-cell multiomic read-preparation toolkit for barcode and UMI extraction, target assignment, read preparation for alignment, and BAM deduplication."
+repository-code: "https://github.com/neurogenomics/carmack"
+license: MIT
+authors:
+  - family-names: Cheshire
+    given-names: Chris
+  - family-names: Hodgetts
+    given-names: Tamara
+  - family-names: Dash
+    given-names: Hiranyamaya
+  - family-names: Skene
+    given-names: Nathan
