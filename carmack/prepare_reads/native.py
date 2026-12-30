@@ -95,7 +95,7 @@ def prepare_native(preparer: ReadPreparer, output: Path, prefix: str) -> Prepare
             }
             pipes = {key: p.stdout.fileno() for key, p in readers.items()}
             pipes.update({key: p.stdin.fileno() for key, p in writers.items()})
-            layout.update({key: f"/dev/fd/{fd}" for key, fd in pipes.items()})
+            layout.update(pipes)
             spec.write_text(json.dumps(layout))
             result = subprocess.run(
                 [str(Path(binary).resolve()), "prepare-reads", str(spec), str(summary)],

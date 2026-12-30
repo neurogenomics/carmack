@@ -174,7 +174,12 @@ UMI and a fixed-length flank after the target. Python supplies the layout and wr
 reports. Other layouts use the general driver. Unusual annotations and failed mate searches
 are replayed in an isolated directory with Python for its normal parsing and errors.
 
-The paired stream uses POSIX descriptors under `/dev/fd`, two gzip readers and five
-compressors. A missing mate or an unsuccessful compression process must leave existing
-FASTQs intact. Run `python -m pytest tests/test_read_preparer.py` and the golden suite
+The paired stream inherits seven anonymous POSIX pipes from Python, two for gzip readers
+and five for compressors. The native reader takes ownership of the child descriptors
+directly. This avoids reopening pipe paths through `/dev/fd` on macOS. Rebuild the
+binary with the matching Python checkout because the layout now carries descriptor
+numbers. A missing mate or a failed codec must leave existing FASTQs intact.
+
+Run `blood test` in `carmack/native/blood`. From the repository root run
+`python -m pytest tests/test_read_preparer.py tests/test_golden_outputs.py`
 with the native path set and with all four native variables set to `0`.

@@ -182,6 +182,18 @@ priv fn flush(fd: std.os.Fd, mut buf: std.bytes.Bytes, final_chunk: bool) needs 
     }
 }
 
+// Each pipe has one owner in the child. Reject aliases and reserved descriptors
+// before adopting any of them, so an invalid layout cannot cause a double close.
+priv fn valid_pipes(pipes: [u64; 7]) -> bool {
+    for i in 0..pipes.len() {
+        if pipes[i] < 3u64 || pipes[i] > 2147483647u64 { return false }
+        for j in 0..i {
+            if pipes[i] == pipes[j] { return false }
+        }
+    }
+    true
+}
+
 priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let raw = std.sys.Fs.read_regular_bounded(spec, 1048576u64)?
     let root = std.json.Cursor.new(raw.view_of())
@@ -205,19 +217,28 @@ priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sy
         minimum: root.field("minimum")?.as_u64()?,
         tail: root.field("tail")?.as_u64()?,
     }
-    let r1 = std.sys.Fs.open(root.field("r1")?.as_str()?, std.sys.OpenHow.Read)?
+    let pipes: [u64; 7] = [
+        root.field("r1")?.as_u64()?, root.field("r2")?.as_u64()?,
+        root.field("rna1")?.as_u64()?, root.field("rna2")?.as_u64()?,
+        root.field("barcodes")?.as_u64()?,
+        root.field("target1")?.as_u64()?, root.field("target2")?.as_u64()?,
+    ]
+    if !valid_pipes(pipes) {
+        fail std.json.Bad { at: 0u64, expected: "distinct inherited pipes", found: .Number }
+    }
+    let r1 = std.os.from_raw(pipes[0].to_i32())
     defer std.sys.Fs.close_quiet(move r1)
-    let r2 = std.sys.Fs.open(root.field("r2")?.as_str()?, std.sys.OpenHow.Read)?
+    let r2 = std.os.from_raw(pipes[1].to_i32())
     defer std.sys.Fs.close_quiet(move r2)
-    let a = std.sys.Fs.open(root.field("rna1")?.as_str()?, std.sys.OpenHow.WriteOnly)?
+    let a = std.os.from_raw(pipes[2].to_i32())
     defer std.sys.Fs.close_quiet(move a)
-    let b = std.sys.Fs.open(root.field("rna2")?.as_str()?, std.sys.OpenHow.WriteOnly)?
+    let b = std.os.from_raw(pipes[3].to_i32())
     defer std.sys.Fs.close_quiet(move b)
-    let c = std.sys.Fs.open(root.field("barcodes")?.as_str()?, std.sys.OpenHow.WriteOnly)?
+    let c = std.os.from_raw(pipes[4].to_i32())
     defer std.sys.Fs.close_quiet(move c)
-    let d = std.sys.Fs.open(root.field("target1")?.as_str()?, std.sys.OpenHow.WriteOnly)?
+    let d = std.os.from_raw(pipes[5].to_i32())
     defer std.sys.Fs.close_quiet(move d)
-    let e = std.sys.Fs.open(root.field("target2")?.as_str()?, std.sys.OpenHow.WriteOnly)?
+    let e = std.os.from_raw(pipes[6].to_i32())
     defer std.sys.Fs.close_quiet(move e)
     let left = stream()
     let right = stream()
@@ -271,4 +292,10 @@ test "repeated tags use their last value" {
     let h = b"id A=old B=1 A=new"
     let f = tag(h, 2u64, b"A")
     assert bytes_eq(h[f.start..f.end], b"new")
+}
+test "paired streams require seven distinct inherited descriptors" {
+    assert valid_pipes([3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64])
+    assert !valid_pipes([3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 3u64])
+    assert !valid_pipes([2u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64])
+    assert !valid_pipes([3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 2147483648u64])
 }
