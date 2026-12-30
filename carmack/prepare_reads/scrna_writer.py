@@ -248,13 +248,10 @@ class ScrnaWriter:
 
         Raises:
             ValueError: If the annotation is missing any barcode or UMI component's
-                value tag or ``*_POS`` tag.
+                value tag or ``*_POS`` tag, the UMI value is empty, or the barcode
+                sequence and quality strings differ in length or contain non-ASCII text.
         """
         umi_start = self.read_span(ann, self.umi_position_key)[0]
-        FastqFile.write_read(r1_stream, ann.read_id, r1_seq[cut:], r1_qual[cut:])
-
-        r2_read_id = ReadAnnotation.parse(r2_name).read_id
-        FastqFile.write_read(r2_stream, r2_read_id, r2_seq, r2_qual)
 
         barcode_values: dict[str, str] = {}
         quality_parts: list[str] = []
@@ -268,7 +265,19 @@ class ScrnaWriter:
         # the window after every barcode segment is what keeps the UMI last, in
         # read-structure order.
         umi_value = self.read_value(ann, self.umi.name)
+        if umi_value == "":
+            raise ValueError(f"Read '{ann.read_id}' carries an empty '{self.umi.name}' tag")
         quality_parts.append(r1_qual[umi_start : umi_start + self.umi.length])
 
         barcodes_seq = self.chemistry.construct_full_barcode(barcode_values) + umi_value
-        FastqFile.write_read(barcodes_stream, ann.read_id, barcodes_seq, "".join(quality_parts))
+        barcodes_qual = "".join(quality_parts)
+        if not barcodes_seq.isascii() or not barcodes_qual.isascii():
+            raise ValueError(f"Read '{ann.read_id}' barcode sequence and quality must be ASCII")
+        if len(barcodes_seq) != len(barcodes_qual):
+            raise ValueError(f"Read '{ann.read_id}' barcode sequence and quality lengths differ")
+        # The three streams pair by position. Validate the barcode record before
+        # either mate is written so a corrupt annotation cannot separate them.
+        FastqFile.write_read(r1_stream, ann.read_id, r1_seq[cut:], r1_qual[cut:])
+        r2_read_id = ReadAnnotation.parse(r2_name).read_id
+        FastqFile.write_read(r2_stream, r2_read_id, r2_seq, r2_qual)
+        FastqFile.write_read(barcodes_stream, ann.read_id, barcodes_seq, barcodes_qual)

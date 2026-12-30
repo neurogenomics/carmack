@@ -246,11 +246,8 @@ class ReadPreparer:
             downstream consumer of that triple reads them by.
 
         Raises:
-            ValueError: If the read reaches the unmatched arm with no ``UMI_POS`` span
-                to take its cut off, or carries a real target index but no
-                ``TGIDX_POS`` span for it or no UMI tag at all -- a corrupt input,
-                since a correctly run assign-targets/extract-umis chain always writes
-                every one of them.
+            ValueError: If an unmatched read has no ``UMI_POS`` span, or a matched
+                read lacks a ``TGIDX_POS`` span or a nonempty UMI value.
         """
         counts.total += 1
         ann = ReadAnnotation.parse(name)
@@ -274,15 +271,13 @@ class ReadPreparer:
         _, tgidx_end = parse_span(pos)
         cut = insert_start(reference=tgidx_end, anchor=self.tgidx_right_anchor, seq=seq)
 
-        # Read before the guard below, and only read: a matched read carrying no UMI tag
-        # is a corrupt input from a chain that cannot have run correctly, and a corrupt
-        # read is refused whether or not its insert turned out to have been sequenced.
-        # Dropping it instead would fold a broken upstream run into a counter that exists
-        # to report a sequencing outcome. Rendering the header stays below the guard,
-        # where the cost is: this is a dict lookup, that is the expensive part.
+        # Validate the UMI before counting an unsequenced insert. Otherwise
+        # a corrupt matched read would look like an ordinary sequencing drop.
         umi = ann.get(self.umi_name)
         if umi is None:
             raise ValueError(f"Read '{ann.read_id}' carries no '{self.umi_name}' tag")
+        if umi == "":
+            raise ValueError(f"Read '{ann.read_id}' carries an empty '{self.umi_name}' tag")
 
         if insert_not_sequenced(cut, seq):
             counts.insert_not_sequenced += 1
@@ -361,7 +356,9 @@ class ReadPreparer:
                 pair is pulled before any output file is opened, so the wholesale
                 mismatch of an R2 belonging to another sample leaves no truncated
                 output behind; a read missing further into an otherwise matching R2
-                surfaces mid-run instead, once output is already flowing.
+                surfaces mid-run instead, once output is already flowing. A missing or
+                empty UMI also fails the run for every matched read and for each
+                unmatched read with an insert.
         """
         prefix = prefix or get_prefix(self.r1_fastq.filename)
 
