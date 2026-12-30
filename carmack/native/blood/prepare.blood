@@ -144,7 +144,14 @@ priv fn dispatch_pair(layout: PrepareLayout, h: [u8], id: u64, seq: [u8], qual: 
         cut = carmack_blood.tgidx.locate_anchor_run(seq, pos.end, layout.base, layout.minimum).end
     }
     out.total += 1u64
-    if cut >= seq.len() { return }
+    if cut >= seq.len() {
+        // Matched reads must carry a UMI even if there is no insert to write.
+        // Use Python's existing diagnostic for an absent tag. An empty tag is present.
+        if matched && tag(h, id, layout.parts[last].name.view_of()).start == 0u64 {
+            fail std.Malformed { at: id }
+        }
+        return
+    }
     out.bases.clear()
     out.qualities.clear()
     if matched {

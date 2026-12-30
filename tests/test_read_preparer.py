@@ -4304,6 +4304,34 @@ class TestNativePairing:
             ReadPreparer(str(first), str(second), CHEMISTRY).prepare_reads(str(tmp_path), "out")
         assert_that(list(tmp_path.glob("out.*"))).is_empty()
 
+    @pytest.mark.parametrize("chemistry", SHIPPED_CHEMISTRIES)
+    @pytest.mark.parametrize("insert", ["", "N"])
+    def test_matched_read_without_umi_fails_before_insert_drop(
+        self, tmp_path: Path, chemistry: str, insert: str
+    ) -> None:
+        native = os.getenv("CARMACK_NATIVE_PREPARE_BIN") not in (None, "", "0")
+        definition = ChemistryFactory.get_chemistry(chemistry)
+        target = next(iter(definition.tgidx_whitelist()))
+        left, right = make_prepare_records_with_inserts(
+            [("good", target, "A"), ("missing", target, insert)],
+            definition.tgidx_right_anchor().length,
+        )
+        header, seq, qual = left[-1]
+        header = " ".join(token for token in header.split() if not token.startswith("UMI="))
+        left[-1] = header, seq, qual
+        first, second = tmp_path / "left.gz", tmp_path / "right.gz"
+        write_fastq(first, left)
+        write_fastq(second, right)
+        previous = none_r1_path(tmp_path, "out")
+        if native:
+            previous.write_bytes(b"previous")
+
+        with pytest.raises(ValueError, match="^Read 'missing' carries no 'UMI' tag$"):
+            ReadPreparer(str(first), str(second), chemistry).prepare_reads(str(tmp_path), "out")
+        if native:
+            assert_that(previous.read_bytes()).is_equal_to(b"previous")
+            assert_that(list(tmp_path.glob("out.*"))).is_equal_to([previous])
+
     def test_short_inserts_and_ambiguous_bases(self, tmp_path: Path) -> None:
         if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
             pytest.skip("requires native paired streaming")

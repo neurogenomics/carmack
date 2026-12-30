@@ -185,7 +185,9 @@ The image sets `CARMACK_NATIVE_PREPARE_BIN` to the same executable. Set this var
 `0` to use the Python pool, or to the local build path when testing a source checkout.
 The native path takes paired gzip streams with a single target, a homopolymer after the
 UMI and a fixed-length flank after the target. Python supplies the layout and writes the
-reports. Other layouts use the general driver. Unusual annotations and failed mate searches
+reports. Other layouts use the general driver. A matched read must carry its UMI tag even
+when the insert was not sequenced. Missing tags must raise the same error as Python before
+the read can be counted as an absent insert. Unusual annotations and failed mate searches
 are replayed in an isolated directory with Python for its normal parsing and errors.
 
 The paired stream inherits seven anonymous POSIX pipes from Python, two for gzip readers
