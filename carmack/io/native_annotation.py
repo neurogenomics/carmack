@@ -52,6 +52,8 @@ def stream_annotations(
             )
         # Status 4 is reserved for inputs requiring Python's general parser.
         # The reader may see a broken pipe when the fast path stops early.
+        if result.returncode == 5:
+            raise ValueError("Invalid FASTQ record")
         if result.returncode == 4 and not writer.returncode:
             log.info("Reprocessing noncanonical FASTQ with Python annotation parser")
             return None

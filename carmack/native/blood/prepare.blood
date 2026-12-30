@@ -12,7 +12,7 @@ priv fn stream() -> ReadStream {
     ReadStream { buf: std.bytes.Bytes.with_capacity(262144u64), spans: [], index: 0u64, used: 0u64, eof: false }
 }
 
-priv fn next_read(fd: std.os.Fd, mut s: ReadStream) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn next_read(fd: std.os.Fd, mut s: ReadStream) -> bool needs { std.sys.Fs } fails { std.sys.IoError, InvalidFastq } {
     while s.index >= s.spans.len() {
         if s.eof { return false }
         s.buf.consume(s.used)
@@ -194,7 +194,7 @@ priv fn valid_pipes(pipes: [u64; 7]) -> bool {
     true
 }
 
-priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, InvalidFastq } {
     let raw = std.sys.Fs.read_regular_bounded(spec, 1048576u64)?
     let root = std.json.Cursor.new(raw.view_of())
     let parts: Vec<Part> = []

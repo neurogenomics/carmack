@@ -42,3 +42,7 @@ Check gzip trailers after parser replay, including unused R2 tails. Follow the n
 preparation section of the development guide. Keep Python pool lifecycle tests on the general
 driver even when the native path is available. Check that early failures release both readers
 before the caller discards the traceback.
+
+When changing the shared FASTQ reader, run the NativeFraming tests with all four native
+variables enabled. Keep malformed records separate from annotation replay and check
+both mates. The binary and its Python callers must agree on the error statuses.

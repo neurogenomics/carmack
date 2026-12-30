@@ -573,7 +573,16 @@ priv struct ReadSpan {
     qual_e: u64
 }
 
-priv fn parse_complete_records(src: [u8], max_reads: u64, is_eof: bool, mut spans: Vec<ReadSpan>) -> u64 fails { std.Malformed } {
+// Broken framing must not be retried by the permissive annotation parser.
+struct InvalidFastq { at: u64 }
+
+priv fn field_end(src: [u8], start: u64, limit: u64) -> u64 {
+    let end = limit
+    while end > start && is_ascii_ws(src[end - 1u64]) { end -= 1u64 }
+    end
+}
+
+priv fn parse_complete_records(src: [u8], max_reads: u64, is_eof: bool, mut spans: Vec<ReadSpan>) -> u64 fails { InvalidFastq } {
     spans.clear()
     let at: u64 = 0u64
     let slen = src.len()
@@ -582,25 +591,26 @@ priv fn parse_complete_records(src: [u8], max_reads: u64, is_eof: bool, mut span
         let rec_start = at
         let l1_nl = std.bytes.find_byte(src, at, slen, '\n')
         if l1_nl == slen {
-            if is_eof { fail std.Malformed { at: rec_start } }
+            if is_eof { fail InvalidFastq { at: rec_start } }
             return rec_start
         }
-        let h_end = if l1_nl > at && src[l1_nl - 1u64] == '\r' { l1_nl - 1u64 } else { l1_nl }
+        let h_end = field_end(src, rec_start, l1_nl)
         at = l1_nl + 1u64
+        if h_end == rec_start { continue }
 
         let s_start = at
         let l2_nl = std.bytes.find_byte(src, at, slen, '\n')
         if l2_nl == slen {
-            if is_eof { fail std.Malformed { at: rec_start } }
+            if is_eof { fail InvalidFastq { at: rec_start } }
             return rec_start
         }
-        let s_end = if l2_nl > s_start && src[l2_nl - 1u64] == '\r' { l2_nl - 1u64 } else { l2_nl }
+        let s_end = field_end(src, s_start, l2_nl)
         at = l2_nl + 1u64
 
         let p_start = at
         let l3_nl = std.bytes.find_byte(src, at, slen, '\n')
         if l3_nl == slen {
-            if is_eof { fail std.Malformed { at: rec_start } }
+            if is_eof { fail InvalidFastq { at: rec_start } }
             return rec_start
         }
         at = l3_nl + 1u64
@@ -610,19 +620,21 @@ priv fn parse_complete_records(src: [u8], max_reads: u64, is_eof: bool, mut span
         let q_end: u64 = 0u64
         if l4_nl == slen {
             if !is_eof { return rec_start }
-            q_end = if slen > q_start && src[slen - 1u64] == '\r' { slen - 1u64 } else { slen }
+            if q_start == slen { fail InvalidFastq { at: q_start } }
+            q_end = field_end(src, q_start, slen)
             at = slen
         } else {
-            q_end = if l4_nl > q_start && src[l4_nl - 1u64] == '\r' { l4_nl - 1u64 } else { l4_nl }
+            q_end = field_end(src, q_start, l4_nl)
             at = l4_nl + 1u64
         }
 
-        if h_end <= rec_start || src[rec_start] != '@' {
-            fail std.Malformed { at: rec_start }
+        if h_end <= rec_start + 1u64 || src[rec_start] != '@' {
+            fail InvalidFastq { at: rec_start }
         }
         if l3_nl <= p_start || src[p_start] != '+' {
-            fail std.Malformed { at: p_start }
+            fail InvalidFastq { at: p_start }
         }
+        if s_end - s_start != q_end - q_start { fail InvalidFastq { at: q_start } }
         spans.push(ReadSpan {
             hdr_s: rec_start + 1u64,
             hdr_e: h_end,
@@ -810,10 +822,11 @@ priv fn run_one_chunk(
     mut perfect: u64,
     mut corrok: u64,
     mut fail_cnt: u64,
-) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, ShortRead } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, InvalidFastq, ShortRead } {
     let consumed = parse_complete_records(in_buf.view_of(), cfg.chunk_reads, is_eof, mut spans)?
     if spans.len() == 0u64 {
-        return false
+        in_buf.consume(consumed)
+        return consumed > 0u64
     }
 
     // Exact matches skip seeding. Otherwise Python rejects a short read before
@@ -873,7 +886,7 @@ priv fn run_one_chunk(
     true
 }
 
-priv fn run_extract_barcodes(cfg: ExtractConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed, ShortRead } {
+priv fn run_extract_barcodes(cfg: ExtractConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, InvalidFastq, ShortRead } {
     let spec_bytes = std.sys.Fs.read_regular_bounded(cfg.spec_path, 67108864u64)?
     let spec = carmack_blood.spec.load_spec_bytes(spec_bytes.view_of())?
     let eng = build_engine(move spec, cfg.fast)
@@ -1069,7 +1082,7 @@ priv fn umi_record(
     }
 }
 
-priv fn run_umi(spec: str, summary: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn run_umi(spec: str, summary: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, InvalidFastq } {
     let raw = std.sys.Fs.read_regular_bounded(spec, 1048576u64)?
     let root = std.json.Cursor.new(raw.view_of())
     let layout = AnnotationLayout {
@@ -1125,6 +1138,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 3u64 && args[0] == "extract-umis" {
             run_umi(args[1], args[2]) catch {
+                InvalidFastq { .. } => { return 5u8 }
                 std.Malformed { .. } => { return 4u8 }
                 std.json.Bad { .. } => { return 2u8 }
                 std.sys.IoError { .. } => { return 1u8 }
@@ -1133,6 +1147,7 @@ pub fn main() -> u8 {
         }
         if args.len() == 3u64 && args[0] == "assign-targets" {
             run_targets(args[1], args[2]) catch {
+                InvalidFastq { .. } => { return 5u8 }
                 std.Malformed { .. } => { return 4u8 }
                 std.json.Bad { .. } => { return 2u8 }
                 std.sys.IoError { .. } => { return 1u8 }
@@ -1141,6 +1156,7 @@ pub fn main() -> u8 {
         }
         if args.len() == 3u64 && args[0] == "prepare-reads" {
             run_prepare(args[1], args[2]) catch {
+                InvalidFastq { .. } => { return 5u8 }
                 std.Malformed { .. } => { return 4u8 }
                 std.json.Bad { .. } => { return 2u8 }
                 std.sys.IoError { .. } => { return 1u8 }
@@ -1226,9 +1242,9 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("Read segment too short for k-mer matching: read length $length, k=$seed")
                 return 3u8
             }
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("malformed fastq")
-                return 1u8
+            InvalidFastq { .. } => {
+                std.sys.Stdio.eprintln("Invalid FASTQ record")
+                return 5u8
             }
         }
         rc
@@ -1249,7 +1265,7 @@ priv fn write_bins(mut out: std.bytes.Bytes, bins: [u64]) {
     out.push_byte(']')
 }
 
-priv fn run_targets(spec: str, summary: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn run_targets(spec: str, summary: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, InvalidFastq } {
     let raw = std.sys.Fs.read_regular_bounded(spec, 1048576u64)?
     let root = std.json.Cursor.new(raw.view_of())
     let layout = AnnotationLayout {

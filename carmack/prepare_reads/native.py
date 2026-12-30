@@ -104,6 +104,8 @@ def prepare_native(preparer: ReadPreparer, output: Path, prefix: str) -> Prepare
             )
         if any(p.returncode for p in writers.values()):
             raise RuntimeError("Compression failed during read preparation")
+        if result.returncode == 5:
+            raise ValueError("Invalid FASTQ record")
         if result.returncode == 4:
             # The native reader can stop early on a missing mate or unusual annotation.
             # Re-read both streams with the general parser for its full validation errors.

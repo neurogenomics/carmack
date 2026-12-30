@@ -134,7 +134,19 @@ The native program processes bounded batches in order and returns the read count
 the extraction statistics. For gzip and plain files, construction checks only the first
 record for emptiness. Explicitly reading the total or requesting the Python batch size
 before extraction can still require a full pass. LZ4 retains the initial count.
-Read preparation runs in Python.
+All four native stages share the FASTQ reader. It ignores blank lines between records,
+trims trailing ASCII whitespace and permits a final quality line without a newline.
+Each record must have an identifier after `@`, a `+` separator and equal sequence and
+quality lengths. A missing final quality line is an error, even after a complete batch.
+The native process returns status 5 on a framing error. Its caller raises `ValueError`
+instead of retrying a malformed record with the general annotation parser. Status 4
+remains reserved for supported Python replay. Rebuild the binary and update the
+wrappers together. Only use output files from a successful command, as a failed
+barcode stream can leave partial output files.
+
+With all four native variables set to the rebuilt binary, run
+`python -m pytest tests/test_native_backend.py -k NativeFraming` to exercise both
+compressed and uncompressed barcode inputs and the downstream stages.
 
 ### UMI extraction
 

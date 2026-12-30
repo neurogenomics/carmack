@@ -229,3 +229,87 @@ class TestNativeInput:
             with pytest.raises(ValueError, match="too short for k-mer matching"):
                 extractor.extract_barcodes(str(tmp_path), name)
             assert_that((tmp_path / f"{name}.bc_stats.txt").exists()).is_false()
+
+
+class TestNativeFraming:
+    @pytest.mark.parametrize("compressed", [True, False])
+    @pytest.mark.parametrize("defect", ["empty-name", "short", "long", "missing", "after-batch"])
+    def test_bad_final_record_cannot_publish_a_summary(
+        self, tmp_path: Path, compressed: bool, defect: str
+    ) -> None:
+        if resolve_native_binary() is None:
+            pytest.skip("requires the native binary")
+        fields = gzip.decompress(CUSTOM_SMALL_R1.read_bytes()).splitlines()[:4]
+        good = b"\n".join(fields) + b"\n"
+        if defect == "empty-name":
+            fields[0] = b"@"
+        elif defect == "short":
+            fields[3] = fields[3][:-1]
+        elif defect == "long":
+            fields[3] += b"I"
+        else:
+            fields.pop()
+        prefix = good * (8192 if defect == "after-batch" else 1)
+        payload = prefix + b"\n".join(fields) + b"\n"
+        path = tmp_path / ("reads.fastq.gz" if compressed else "reads.fastq")
+        path.write_bytes(gzip.compress(payload) if compressed else payload)
+        extractor = BarcodeExtractor(str(path), "carmack_custom_seq_1_0", n_workers=2)
+        with pytest.raises(ValueError, match="FASTQ"):
+            extractor.extract_barcodes(str(tmp_path), "sample")
+        assert_that((tmp_path / "sample.bc_stats.txt").exists()).is_false()
+
+    @pytest.mark.parametrize("compressed", [True, False])
+    def test_text_framing_preserves_complete_reads(self, tmp_path: Path, compressed: bool) -> None:
+        if resolve_native_binary() is None:
+            pytest.skip("requires the native binary")
+        fields = gzip.decompress(CUSTOM_SMALL_R1.read_bytes()).splitlines()[:4]
+        first = b"\r\n".join(fields) + b"\r\n"
+        second = b"\n".join(fields)
+        spaced = b" \t\n".join(fields) + b"  \n\n"
+        for name, data in (("plain", first + second), ("padded", spaced + second + b"\n\n")):
+            folder = tmp_path / name
+            folder.mkdir()
+            path = tmp_path / (name + (".fastq.gz" if compressed else ".fastq"))
+            path.write_bytes(gzip.compress(data) if compressed else data)
+            extractor = BarcodeExtractor(str(path), "carmack_custom_seq_1_0", n_workers=2)
+            extractor.extract_barcodes(str(folder), "sample")
+            assert_that(extractor.total_reads).is_equal_to(2)
+        TestNativeBackendParity._assert_outputs_identical(tmp_path / "plain", tmp_path / "padded")
+
+    @pytest.mark.parametrize("stage", ["umi", "target", "left", "right"])
+    def test_bad_quality_is_not_replayed_as_a_noncanonical_annotation(
+        self, tmp_path: Path, stage: str
+    ) -> None:
+        from carmack.assign_targets.target_assigner import TargetAssigner
+        from carmack.prepare_reads.read_preparer import ReadPreparer
+        from carmack.umi.umi_extractor import UmiExtractor
+
+        route = {"umi": "UMI", "target": "TARGET"}.get(stage, "PREPARE")
+        if os.environ.get(f"CARMACK_NATIVE_{route}_BIN", "") in ("", "0"):
+            pytest.skip("requires native FASTQ streaming")
+        chemistry = "carmack_custom_seq_1_0"
+        data = CUSTOM_SMALL_R1.parent
+        annotated = {"umi": "r1_annotated", "target": "r1_umi"}.get(stage, "r1_tgidx")
+        left = data / "expected" / f"custom_seq_1_0_small_R1.{annotated}.fastq"
+        right = data / "custom_seq_1_0_small_R2.fastq.gz"
+        first = tmp_path / "left.fastq.gz"
+        second = tmp_path / "right.fastq.gz"
+        for path, raw in (
+            (first, left.read_bytes()),
+            (second, gzip.decompress(right.read_bytes())),
+        ):
+            lines = raw.splitlines()
+            if (path == second) == (stage == "right"):
+                lines[7] = lines[7][:-1]
+            path.write_bytes(gzip.compress(b"\n".join(lines) + b"\n"))
+
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.raises(ValueError, match="FASTQ"):
+            if stage == "umi":
+                UmiExtractor(str(first), chemistry).extract_umis(str(out), "sample")
+            elif stage == "target":
+                TargetAssigner(str(first), chemistry).assign_targets(str(out), "sample")
+            else:
+                ReadPreparer(str(first), str(second), chemistry).prepare_reads(str(out), "sample")
+        assert_that(list(out.iterdir())).is_empty()
