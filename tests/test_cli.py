@@ -1,9 +1,12 @@
 # pylint: disable=missing-function-docstring, missing-class-docstring
 
+import gzip
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -497,3 +500,76 @@ class TestCli(unittest.TestCase):
         self.assertIn("split-bam", result.output)
         self.assertIn("call-cells", result.output)
         self.assertIn("linear-dedup", result.output)
+
+
+class TestProgress:
+    """A quiet command must only change the display for its own invocation."""
+
+    @staticmethod
+    def _run(out: Path, flags: list[str], *, missing: bool = False) -> str:
+        out.mkdir()
+        bam = (
+            "tests/data/linear_dedup_fixture_missing_cb.bam" if missing else LINEAR_DEDUP_BAM_PATH
+        )
+        args = [*flags, "linear-dedup", bam, bam + ".bai", "--output_dir", str(out)]
+        # Each invocation owns its console, including after the command fails.
+        with (
+            mock.patch.object(carmack.__main__.log, "handlers", []),
+            mock.patch("carmack.linear_dedup.linear_dedup_reporting.datetime") as clock,
+        ):
+            # Reports include the generation time, even across a second boundary.
+            clock.now.return_value = datetime(2025, 1, 1, tzinfo=timezone.utc)
+            result = CliRunner().invoke(carmack.__main__.carmack_cli, args)
+        if missing:
+            assert_that(result.exception).is_instance_of(ValueError)
+        else:
+            assert_that(result.exit_code).is_equal_to(0)
+        return result.stdout
+
+    @pytest.mark.parametrize(
+        "flags", [["--hide-progress"], ["--verbose"], ["-v", "--hide-progress"]]
+    )
+    def test_quiet_and_visible_runs(self, tmp_path: Path, flags: list[str]) -> None:
+        quiet, visible = tmp_path / "quiet", tmp_path / "visible"
+        stopped = self._run(quiet, flags)
+        shown = self._run(visible, [])
+        for label in ("Deduplicating reads", "Writing deduplicated reads"):
+            assert_that(shown).contains(label)
+            assert_that(stopped).does_not_contain(label)
+        outputs = {file.name: file.read_bytes() for file in visible.iterdir()}
+        assert_that(outputs).is_length(6)
+        assert_that({file.name: file.read_bytes() for file in quiet.iterdir()}).is_equal_to(
+            outputs
+        )
+
+    def test_failed_quiet_run_restores_progress(self, tmp_path: Path) -> None:
+        self._run(tmp_path / "failed", ["--hide-progress"], missing=True)
+        # A fresh invocation would set its own option, hiding a leaked setting.
+        from rich.progress import Progress
+
+        assert_that(carmack.utils.progress_bar("reads")).is_instance_of(Progress)
+
+    def test_batch_updates_without_a_known_total(self, tmp_path: Path) -> None:
+        expected = Path("tests/data/golden/expected")
+        prefix = "custom_seq_1_0_small_R1"
+        args = [
+            "--hide-progress",
+            "assign-targets",
+            str(expected / f"{prefix}.r1_umi.fastq"),
+            "-c",
+            "carmack_custom_seq_1_0",
+            "-o",
+            str(tmp_path),
+            "-n",
+            "1",
+            "-p",
+            "sample",
+        ]
+        with mock.patch.object(carmack.__main__.log, "handlers", []):
+            result = CliRunner().invoke(carmack.__main__.carmack_cli, args)
+        assert_that(result.exit_code).is_equal_to(0)
+        assert_that(result.stdout).does_not_contain("Assigning target indices")
+        with gzip.open(tmp_path / "sample.r1_tgidx.fastq.gz", "rb") as stream:
+            assert_that(stream.read()).is_equal_to(
+                (expected / f"{prefix}.r1_tgidx.fastq").read_bytes()
+            )
