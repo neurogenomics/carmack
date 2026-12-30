@@ -320,7 +320,7 @@ def split_bam(bam, bai, output_dir, prefix, cpu_count):
 @click.argument("bed", required=True, nargs=1, type=click.Path(exists=True), metavar="<peaks_bed>")
 @click.argument("bam", required=True, nargs=1, type=click.Path(exists=True), metavar="<tagged_bam>")
 @click.argument("bai", required=False, nargs=1, type=click.Path(exists=True), default=None, metavar="<bai>")
-@click.option("-c", "--force_n", required=False, type=int, default=None, help="Force selection of top n cells")
+@click.option("-c", "--force_n", required=False, type=int, default=None, help="Force selection of top n cells (0 selects all; required when no knee is detected)")
 @click.option("-m", "--min_overlap", required=False, type=int, default=1, show_default=True, help="Minimum number of basepairs overlapping a peak to be considered")
 @click.option("-g", "--visualise", is_flag=True, default=False, help="Save barcode rank plot with threshold")
 @click.option("-o", "--output_dir", required=False, type=click.Path(exists=True), default=".", help="Output directory to save generated files")
@@ -346,8 +346,8 @@ def call_cells(bed, bam, bai, force_n, min_overlap, visualise, output_dir, prefi
 
     if visualise:
         plot = cell_caller.make_plot(force_n=force_n)
-        prefix = f"{prefix}_" if prefix else ""
-        plot.savefig(os.path.join(output_dir, f"{prefix}barcode_matrix.png"))
+        plot_prefix = f"{prefix}_" if prefix else ""
+        plot.savefig(os.path.join(output_dir, f"{plot_prefix}barcode_matrix.png"))
 
     cell_caller.export(output_dir, prefix, force_n)
 
