@@ -4301,3 +4301,35 @@ class TestNativePairing:
             )
         assert_that(stats.insert_not_sequenced).is_equal_to(1)
         assert_that(read_fastq(none_r1_path(tmp_path, "out"))[0][1]).is_equal_to("N")
+
+    @pytest.mark.parametrize("damaged", [False, True])
+    def test_parser_replay_checks_unused_mate_tail(self, tmp_path: Path, damaged: bool) -> None:
+        if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
+            pytest.skip("requires native paired streaming")
+        left, right = make_prepare_records([("keep", None)], 0)
+        header, sequence, quality = left[0]
+        # A tab requires the general parser. Only the first mate is needed for pairing.
+        left[0] = (header.replace(" ", "\t", 1), sequence, quality)
+        first, second = tmp_path / "a.gz", tmp_path / "b.gz"
+        write_fastq(first, left)
+        write_fastq(second, right + [build_r2_read("unused")] * 32768)
+        if damaged:
+            data = bytearray(second.read_bytes())
+            data[-8] ^= 1
+            second.write_bytes(data)
+
+        previous = none_r1_path(tmp_path, "out")
+        previous.write_bytes(b"previous")
+        preparer = ReadPreparer(str(first), str(second), CHEMISTRY, n_workers=1)
+        with mock.patch.object(
+            ReadPreparer, "_prepare_python", autospec=True, side_effect=ReadPreparer._prepare_python
+        ) as replay:
+            if damaged:
+                with pytest.raises(RuntimeError, match="Decompression failed"):
+                    preparer.prepare_reads(str(tmp_path), "out")
+                assert_that(previous.read_bytes()).is_equal_to(b"previous")
+                assert_that(list(tmp_path.glob("out.*"))).is_equal_to([previous])
+            else:
+                preparer.prepare_reads(str(tmp_path), "out")
+                assert_that(read_fastq(previous)).is_length(1)
+            replay.assert_called_once()

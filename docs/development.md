@@ -178,8 +178,11 @@ The paired stream inherits seven anonymous POSIX pipes from Python, two for gzip
 and five for compressors. The native reader takes ownership of the child descriptors
 directly. This avoids reopening pipe paths through `/dev/fd` on macOS. Rebuild the
 binary with the matching Python checkout because the layout now carries descriptor
-numbers. A missing mate or a failed codec must leave existing FASTQs intact.
+numbers. A missing mate or a failed codec must leave existing FASTQs intact. If replay
+succeeds after an input reader stopped early, `gzip -t` checks that stream to its trailer
+before any staged FASTQs replace existing files.
 
 Run `blood test` in `carmack/native/blood`. From the repository root run
-`python -m pytest tests/test_read_preparer.py tests/test_golden_outputs.py`
-with the native path set and with all four native variables set to `0`.
+`python -m pytest tests/test_read_preparer.py` and
+`python -m pytest tests/test_golden_outputs.py -k golden` with the native path set and
+with all four native variables set to `0`.
