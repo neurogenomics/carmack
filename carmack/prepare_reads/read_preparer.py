@@ -296,25 +296,29 @@ class ReadPreparer:
         return MatchedOutcome(tgidx=tgidx, header=header, r1_seq=seq[cut:], r1_qual=qual[cut:])
 
     def _prepare_python(self, output_path: Path, prefix: str) -> PrepareCounts:
-        r1_reads = self.r1_fastq.open_read_iterator(as_string=True)
-        r2_reads = self.r2_fastq.open_read_iterator(as_string=True)
-        pairs = iter_paired_reads(r1_reads, r2_reads)
-
-        # Pulled before anything is opened, because the first pair is the one whose
-        # failure is worth catching early: an R2 from another sample matches the first
-        # R1 read nowhere, so this `next()` walks the whole of R2 out and raises with
-        # no executor, no writer and no partial output file behind it. A read missing
-        # from an otherwise matching R2 can only surface where the pairing reaches it,
-        # mid-stream and with output already open, so this buys nothing for that case.
-        first_pair = next(pairs, None)
-        if first_pair is not None:
-            pairs = chain([first_pair], pairs)
-
-        none_r1_path = output_path / f"{prefix}.none.r1.fastq.gz"
-        none_r2_path = output_path / f"{prefix}.none.r2.fastq.gz"
-        none_barcodes_path = output_path / f"{prefix}.none.barcodes.fastq.gz"
-
         with ExitStack() as stack:
+            # An early pairing or writer failure can leave both gzip readers
+            # suspended while the caller retains the exception traceback.
+            r1_reads = self.r1_fastq.open_read_iterator(as_string=True)
+            stack.callback(r1_reads.close)
+            r2_reads = self.r2_fastq.open_read_iterator(as_string=True)
+            stack.callback(r2_reads.close)
+            pairs = iter_paired_reads(r1_reads, r2_reads)
+
+            # Pulled before writers open, because the first pair is the one whose
+            # failure is worth catching early: an R2 from another sample matches the first
+            # R1 read nowhere, so this `next()` walks the whole of R2 out and raises with
+            # no executor, no writer and no partial output file behind it. A read missing
+            # from an otherwise matching R2 can only surface where the pairing reaches it,
+            # mid-stream and with output already open, so this buys nothing for that case.
+            first_pair = next(pairs, None)
+            if first_pair is not None:
+                pairs = chain([first_pair], pairs)
+
+            none_r1_path = output_path / f"{prefix}.none.r1.fastq.gz"
+            none_r2_path = output_path / f"{prefix}.none.r2.fastq.gz"
+            none_barcodes_path = output_path / f"{prefix}.none.barcodes.fastq.gz"
+
             none_r1_stream = stack.enter_context(GzipFile(str(none_r1_path)).open_write_stream())
             none_r2_stream = stack.enter_context(GzipFile(str(none_r2_path)).open_write_stream())
             none_barcodes_stream = stack.enter_context(

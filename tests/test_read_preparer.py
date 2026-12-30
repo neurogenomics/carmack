@@ -3266,6 +3266,26 @@ class TestReadPreparerPoolWiring:
             batch_size=PREPARE_POOL_BATCH_SIZE,
         )
 
+    def test_writer_open_failure_closes_both_input_streams(
+        self, preparer: ReadPreparer, tmp_path: Path
+    ) -> None:
+        """Release both partially consumed readers even while a caller holds their iterators."""
+        first = preparer.r1_fastq.open_read_iterator(as_string=True)
+        second = preparer.r2_fastq.open_read_iterator(as_string=True)
+        try:
+            with (
+                mock.patch.object(preparer.r1_fastq, "open_read_iterator", return_value=first),
+                mock.patch.object(preparer.r2_fastq, "open_read_iterator", return_value=second),
+                mock.patch.object(GzipFile, "open_write_stream", side_effect=OSError("writer")),
+                pytest.raises(OSError, match="writer"),
+            ):
+                preparer.prepare_reads(str(tmp_path), "sample")
+            assert_that(next(first, None)).is_none()
+            assert_that(next(second, None)).is_none()
+        finally:
+            first.close()
+            second.close()
+
     def test_all_writer_opens_precede_the_executor_enter_and_all_closes_follow_the_executor_exit_and_shutdown(
         self, preparer: ReadPreparer, prepare_pool_harness: PreparePoolHarness, tmp_path: Path
     ) -> None:

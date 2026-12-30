@@ -180,7 +180,8 @@ directly. This avoids reopening pipe paths through `/dev/fd` on macOS. Rebuild t
 binary with the matching Python checkout because the layout now carries descriptor
 numbers. A missing mate or a failed codec must leave existing FASTQs intact. If replay
 succeeds after an input reader stopped early, `gzip -t` checks that stream to its trailer
-before any staged FASTQs replace existing files.
+before any staged FASTQs replace existing files. Python closes both input iterators on
+every exit, including a failed first pairing or a writer that could not start.
 
 Run `blood test` in `carmack/native/blood`. From the repository root run
 `python -m pytest tests/test_read_preparer.py` and
