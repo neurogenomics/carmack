@@ -1,9 +1,11 @@
 # pylint: disable=missing-function-docstring, missing-class-docstring
 
+import gzip
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -511,7 +513,12 @@ class TestProgress:
         )
         args = [*flags, "linear-dedup", bam, bam + ".bai", "--output_dir", str(out)]
         # Each invocation owns its console, including after the command fails.
-        with mock.patch.object(carmack.__main__.log, "handlers", []):
+        with (
+            mock.patch.object(carmack.__main__.log, "handlers", []),
+            mock.patch("carmack.linear_dedup.linear_dedup_reporting.datetime") as clock,
+        ):
+            # Reports include the generation time, even across a second boundary.
+            clock.now.return_value = datetime(2025, 1, 1, tzinfo=timezone.utc)
             result = CliRunner().invoke(carmack.__main__.carmack_cli, args)
         if missing:
             assert_that(result.exception).is_instance_of(ValueError)
@@ -537,5 +544,32 @@ class TestProgress:
 
     def test_failed_quiet_run_restores_progress(self, tmp_path: Path) -> None:
         self._run(tmp_path / "failed", ["--hide-progress"], missing=True)
-        shown = self._run(tmp_path / "next", [])
-        assert_that(shown).contains("Writing deduplicated reads")
+        # A fresh invocation would set its own option, hiding a leaked setting.
+        from rich.progress import Progress
+
+        assert_that(carmack.utils.progress_bar("reads")).is_instance_of(Progress)
+
+    def test_batch_updates_without_a_known_total(self, tmp_path: Path) -> None:
+        expected = Path("tests/data/golden/expected")
+        prefix = "custom_seq_1_0_small_R1"
+        args = [
+            "--hide-progress",
+            "assign-targets",
+            str(expected / f"{prefix}.r1_umi.fastq"),
+            "-c",
+            "carmack_custom_seq_1_0",
+            "-o",
+            str(tmp_path),
+            "-n",
+            "1",
+            "-p",
+            "sample",
+        ]
+        with mock.patch.object(carmack.__main__.log, "handlers", []):
+            result = CliRunner().invoke(carmack.__main__.carmack_cli, args)
+        assert_that(result.exit_code).is_equal_to(0)
+        assert_that(result.stdout).does_not_contain("Assigning target indices")
+        with gzip.open(tmp_path / "sample.r1_tgidx.fastq.gz", "rb") as stream:
+            assert_that(stream.read()).is_equal_to(
+                (expected / f"{prefix}.r1_tgidx.fastq").read_bytes()
+            )
