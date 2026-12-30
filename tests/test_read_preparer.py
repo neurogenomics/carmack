@@ -4353,3 +4353,26 @@ class TestNativePairing:
                 preparer.prepare_reads(str(tmp_path), "out")
                 assert_that(read_fastq(previous)).is_length(1)
             replay.assert_called_once()
+
+    @pytest.mark.parametrize("replay", [True, False])
+    def test_rejects_incomplete_unused_mate_outside_first_buffer(
+        self, tmp_path: Path, replay: bool
+    ) -> None:
+        if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
+            pytest.skip("requires native paired streaming")
+        left, right = make_prepare_records([("keep", None)], 0)
+        if replay:
+            header, sequence, quality = left[0]
+            left[0] = (header.replace(" ", "\t", 1), sequence, quality)
+        first, second = tmp_path / "a.gz", tmp_path / "b.gz"
+        write_fastq(first, left)
+        write_fastq(second, right + [build_r2_read("unused")] * 32768)
+        with gzip.open(second, "ab") as stream:
+            stream.write(b"@incomplete\nACGT\n+\n")
+        previous = none_r1_path(tmp_path, "out")
+        previous.write_bytes(b"previous")
+        preparer = ReadPreparer(str(first), str(second), CHEMISTRY, n_workers=1)
+        with pytest.raises(ValueError, match="FASTQ"):
+            preparer.prepare_reads(str(tmp_path), "out")
+        assert_that(previous.read_bytes()).is_equal_to(b"previous")
+        assert_that(list(tmp_path.glob("out.*"))).is_equal_to([previous])

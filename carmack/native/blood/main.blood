@@ -591,6 +591,7 @@ priv fn parse_complete_records(src: [u8], max_reads: u64, is_eof: bool, mut span
         let rec_start = at
         let l1_nl = std.bytes.find_byte(src, at, slen, '\n')
         if l1_nl == slen {
+            if is_eof && field_end(src, rec_start, slen) == rec_start { return slen }
             if is_eof { fail InvalidFastq { at: rec_start } }
             return rec_start
         }

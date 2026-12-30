@@ -266,7 +266,7 @@ class TestNativeFraming:
         first = b"\r\n".join(fields) + b"\r\n"
         second = b"\n".join(fields)
         spaced = b" \t\n".join(fields) + b"  \n\n"
-        for name, data in (("plain", first + second), ("padded", spaced + second + b"\n\n")):
+        for name, data in (("plain", first + second), ("padded", spaced + second + b"\n\n \t")):
             folder = tmp_path / name
             folder.mkdir()
             path = tmp_path / (name + (".fastq.gz" if compressed else ".fastq"))
@@ -313,3 +313,26 @@ class TestNativeFraming:
             else:
                 ReadPreparer(str(first), str(second), chemistry).prepare_reads(str(out), "sample")
         assert_that(list(out.iterdir())).is_empty()
+
+    @pytest.mark.parametrize("defect", ["incomplete-first", "malformed-after-tab"])
+    def test_bad_umi_input_cannot_publish_an_empty_or_truncated_stream(
+        self, tmp_path: Path, defect: str
+    ) -> None:
+        from carmack.umi.umi_extractor import UmiExtractor
+
+        if os.environ.get("CARMACK_NATIVE_UMI_BIN", "") in ("", "0"):
+            pytest.skip("requires native UMI streaming")
+        source = CUSTOM_SMALL_R1.parent / "expected" / "custom_seq_1_0_small_R1.r1_annotated.fastq"
+        lines = source.read_bytes().splitlines()[:4]
+        payload = b"\n".join(lines[:3]) + b"\n"
+        if defect == "malformed-after-tab":
+            lines[0] = lines[0].replace(b" ", b"\t", 1)
+            payload = (b"\n".join(lines) + b"\n") * 4096 + payload
+        path = tmp_path / "reads.fastq.gz"
+        path.write_bytes(gzip.compress(payload))
+        previous = tmp_path / "out.r1_umi.fastq.gz"
+        previous.write_bytes(b"previous")
+        extractor = UmiExtractor(str(path), "carmack_custom_seq_1_0")
+        with pytest.raises(ValueError, match="FASTQ"):
+            extractor.extract_umis(str(tmp_path), "out")
+        assert_that(previous.read_bytes()).is_equal_to(b"previous")

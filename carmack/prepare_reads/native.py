@@ -16,6 +16,7 @@ from carmack.assign_targets.target_assigner import NO_TARGET
 from carmack.chemistry.annotation import position_key
 from carmack.chemistry.read_component import ReadComponentType
 from carmack.io.gzip_file import resolve_gzip_write_command
+from carmack.io.native_annotation import check_gzip_records
 from carmack.prepare_reads.prepare_reporting import PrepareCounts
 
 if TYPE_CHECKING:
@@ -111,13 +112,9 @@ def prepare_native(preparer: ReadPreparer, output: Path, prefix: str) -> Prepare
             # Re-read both streams with the general parser for its full validation errors.
             log.info("Reprocessing paired FASTQ with the Python annotation parser")
             counts = preparer._prepare_python(stage, prefix)
-            # Early replay can break a healthy input pipe. Pairing may also stop
-            # before the R2 trailer, so independently verify any unfinished reader.
-            for key, reader in readers.items():
-                if reader.returncode:
-                    with open(inputs[key].filename, "rb") as source:
-                        if subprocess.run(["gzip", "-t"], stdin=source, check=False).returncode:
-                            raise RuntimeError("Decompression failed during read preparation")
+            # Python can stop at the last match, before a damaged mate or gzip trailer.
+            for fastq in inputs.values():
+                check_gzip_records(fastq.filename)
         else:
             result.check_returncode()
             if any(p.returncode for p in readers.values()):

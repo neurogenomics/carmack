@@ -140,13 +140,15 @@ Each record must have an identifier after `@`, a `+` separator and equal sequenc
 quality lengths. A missing final quality line is an error, even after a complete batch.
 The native process returns status 5 on a framing error. Its caller raises `ValueError`
 instead of retrying a malformed record with the general annotation parser. Status 4
-remains reserved for supported Python replay. Rebuild the binary and update the
+remains reserved for supported Python replay. The annotation wrapper checks the
+first record before parsing its header and checks the full input before replay. Rebuild the binary and update the
 wrappers together. Only use output files from a successful command, as a failed
 barcode stream can leave partial output files.
 
 With all four native variables set to the rebuilt binary, run
 `python -m pytest tests/test_native_backend.py -k NativeFraming` to exercise both
-compressed and uncompressed barcode inputs and the downstream stages.
+compressed and uncompressed barcode inputs and the downstream stages. Run the
+read preparation tests below to check unused mates after a successful match.
 
 ### UMI extraction
 
@@ -191,8 +193,8 @@ and five for compressors. The native reader takes ownership of the child descrip
 directly. This avoids reopening pipe paths through `/dev/fd` on macOS. Rebuild the
 binary with the matching Python checkout because the layout now carries descriptor
 numbers. A missing mate or a failed codec must leave existing FASTQs intact. If replay
-succeeds after an input reader stopped early, `gzip -t` checks that stream to its trailer
-before any staged FASTQs replace existing files. Python closes both input iterators on
+succeeds, both inputs are checked for valid records and intact gzip trailers before
+any staged FASTQs replace existing files. This includes unmatched trailing mates. Python closes both input iterators on
 every exit, including a failed first pairing or a writer that could not start.
 
 Run `blood test` in `carmack/native/blood`. From the repository root run

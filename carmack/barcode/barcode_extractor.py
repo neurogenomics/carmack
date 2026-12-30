@@ -62,7 +62,10 @@ class BarcodeExtractor:
         if resolve_native_binary() is not None and self.fastq.compressor in (None, "gzip"):
             opener = gzip.open if self.fastq.compressor else open
             with opener(fastq_file, "rb") as stream:
-                empty = any(not stream.readline() for _ in range(LINES_PER_READ))
+                header = next((line for line in stream if line.strip()), None)
+                empty = header is None or any(
+                    not stream.readline() for _ in range(LINES_PER_READ - 1)
+                )
         else:
             empty = self.total_reads == 0
         if empty:

@@ -264,11 +264,8 @@ priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sy
         flush(d, mut out.target1, false)?
         flush(e, mut out.target2, false)?
     }
-    // The unmatched suffix must still reach the gzip trailer.
-    while !right.eof {
-        right.buf.clear()
-        right.eof = std.sys.Fs.read_some(r2, mut right.buf)? == 0u64
-    }
+    // Validate the unused suffix independently of where the last matched buffer ended.
+    while next_read(r2, mut right)? {}
     flush(a, mut out.rna1, true)?
     flush(b, mut out.rna2, true)?
     flush(c, mut out.barcodes, true)?

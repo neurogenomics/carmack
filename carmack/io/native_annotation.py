@@ -5,6 +5,7 @@ import json
 import logging
 import subprocess
 import tempfile
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
@@ -14,6 +15,30 @@ from carmack.io.read_annotation import ReadAnnotation
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
+
+
+def check_gzip_records(filename: str, *, first_only: bool = False) -> bytes | None:
+    """Check the first record or validate an entire input before accepting a Python replay."""
+    try:
+        with gzip.open(filename, "rb") as source:
+            for line in source:
+                header = line.rstrip()
+                if not header:
+                    continue
+                seq, plus, quality = source.readline(), source.readline(), source.readline()
+                if (
+                    not header.startswith(b"@")
+                    or len(header) == 1
+                    or not plus.startswith(b"+")
+                    or not quality
+                    or len(seq.rstrip()) != len(quality.rstrip())
+                ):
+                    raise ValueError(f"Invalid FASTQ record in {filename!r}")
+                if first_only:
+                    return header
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise RuntimeError(f"Decompression failed for {filename!r}") from exc
+    return None
 
 
 def stream_annotations(
@@ -26,10 +51,9 @@ def stream_annotations(
     parse_counts: Callable[[list], T],
 ) -> T | None:
     """Return validated counts, or None if this stream needs the general parser."""
-    with gzip.open(filename, "rb") as source:
-        header = source.readline()
-        if not header or not all(source.readline() for _ in range(3)):
-            return None
+    header = check_gzip_records(filename, first_only=True)
+    if header is None:
+        return None
     validate_header(ReadAnnotation.parse(header.strip()[1:].decode()))
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         spec = Path(tmp) / "layout.json"
@@ -55,6 +79,7 @@ def stream_annotations(
         if result.returncode == 5:
             raise ValueError("Invalid FASTQ record")
         if result.returncode == 4 and not writer.returncode:
+            check_gzip_records(filename)
             log.info("Reprocessing noncanonical FASTQ with Python annotation parser")
             return None
         result.check_returncode()
