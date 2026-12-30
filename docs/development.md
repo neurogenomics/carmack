@@ -164,3 +164,26 @@ the staged output is discarded and the input is processed again in Python.
 Python writes all reports. Test both paths with
 `python -m pytest tests/test_target_assigner.py tests/test_umi_extractor.py`
 and the full golden suite. The pool harness explicitly exercises Python.
+
+## Native paired preparation
+
+The image sets `CARMACK_NATIVE_PREPARE_BIN` to the same executable. Set this variable to
+`0` to use the Python pool, or to the local build path when testing a source checkout.
+The native path takes paired gzip streams with a single target, a homopolymer after the
+UMI and a fixed-length flank after the target. Python supplies the layout and writes the
+reports. Other layouts use the general driver. Unusual annotations and failed mate searches
+are replayed in an isolated directory with Python for its normal parsing and errors.
+
+The paired stream inherits seven anonymous POSIX pipes from Python, two for gzip readers
+and five for compressors. The native reader takes ownership of the child descriptors
+directly. This avoids reopening pipe paths through `/dev/fd` on macOS. Rebuild the
+binary with the matching Python checkout because the layout now carries descriptor
+numbers. A missing mate or a failed codec must leave existing FASTQs intact. If replay
+succeeds after an input reader stopped early, `gzip -t` checks that stream to its trailer
+before any staged FASTQs replace existing files. Python closes both input iterators on
+every exit, including a failed first pairing or a writer that could not start.
+
+Run `blood test` in `carmack/native/blood`. From the repository root run
+`python -m pytest tests/test_read_preparer.py` and
+`python -m pytest tests/test_golden_outputs.py -k golden` with the native path set and
+with all four native variables set to `0`.

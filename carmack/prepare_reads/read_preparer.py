@@ -44,6 +44,7 @@ from carmack.io.read_annotation import ReadAnnotation
 from carmack.mqc_report import write_mqc_payloads
 from carmack.parallel import map_batches_in_order
 from carmack.prepare_reads.insert_locator import insert_not_sequenced, insert_start
+from carmack.prepare_reads.native import prepare_native
 from carmack.prepare_reads.prepare_reporting import PrepareCounts, PrepareStats
 from carmack.prepare_reads.scrna_writer import ScrnaWriter
 from carmack.prepare_reads.sctip_writer import (
@@ -294,98 +295,30 @@ class ReadPreparer:
         counts.target_counts[tgidx] += 1
         return MatchedOutcome(tgidx=tgidx, header=header, r1_seq=seq[cut:], r1_qual=qual[cut:])
 
-    def prepare_reads(self, output_dir: str = ".", prefix: str | None = None) -> PrepareStats:
-        """Stream the paired reads, dispatch every one and write the output files.
-
-        Every input read is written exactly once, to exactly one output arm -- the scRNA
-        arm's three files for an unmatched read, or one target bucket's (R1, R2) pair for
-        a matched one -- unless its computed insert start has reached the end of the read,
-        in which case it is written nowhere at all and counted as ``insert_not_sequenced``
-        instead. That is this stage's one filtering case, and it exists because such a
-        read has nothing left past its cut: written out, it would be a zero-length record,
-        syntactically valid enough to clear every framing and length check and so to
-        desync the next reader that meets it rather than to be refused by it. Reads
-        written plus reads dropped therefore still reconciles with reads read -- the
-        three-term invariant :class:`PrepareStats` states and checks. The decision is
-        taken in the worker, where the cut is computed and the tallies are kept, so one
-        guard covers both arms instead of each arm answering it wherever its own writer
-        happens to run.
-
-        Report files are written once the run is over: the ``prepare_stats.txt`` report,
-        a ``detected_targets.txt`` giving the read count of just the arms and buckets
-        that actually received one, and one MultiQC file per payload, since MultiQC
-        builds one section out of one custom-content file and discards whatever a stage
-        nests inside it. The detected-targets file exists because the stats report tells
-        a machine nothing it can act on directly and the output directory tells it
-        nothing at all: every whitelisted target's bucket is opened below, so an absent
-        target still leaves a valid, empty bucket behind for a consumer to trip over,
-        and the counts are what that consumer sizes its fan-out from. A
-        ``none.barcodes.json`` layout sidecar is always written too, so a consumer can
-        locate the cell barcode and the UMI in the barcodes record without re-deriving
-        the chemistry.
-
-        The output side opens a dynamic number of gzip writers: three fixed files plus
-        one (R1, R2) pair per entry in the chemistry's target index whitelist, all of
-        them held open for the whole run through a single :class:`~contextlib.ExitStack`
-        rather than a fixed `with` tuple, since the whitelist's size is not known until
-        the chemistry is resolved. Every one of those writers is entered before the
-        :class:`~concurrent.futures.ProcessPoolExecutor` that follows them, with no
-        exception: a `ProcessPoolExecutor` forks its workers on the first batch it is
-        handed, and a forked worker inherits the write end of every compressor's input
-        pipe that was already open at that point. A gzip writer entered AFTER the
-        executor would therefore never see its pipe closed by the workers that inherited
-        it, and closing it from the parent alone waits forever for a pipe some other
-        process still holds open. `ExitStack` unwinds in the reverse of entry order, so
-        entering the executor last is what makes it the first thing torn down -- releasing
-        every inherited pipe end before any writer is asked to finish -- on every exit
-        path, including the exception path a mismatched R1/R2 pair takes partway through
-        a run.
-
-        R2 never crosses into a worker process: `prepare_read` computes everything a
-        writer needs from R1 alone, so R2 is threaded around the pool instead, held in a
-        sidecar deque that `r1_batches_with_r2_sidecar` keeps aligned with the R1 batches
-        actually submitted. `map_batches_in_order` yields a batch's outcome only once it
-        has drained that batch's result, in the order the batches were submitted, so the
-        sidecar's next entry is always the R2 half belonging to the outcome just yielded.
-
-        Args:
-            output_dir: Directory the generated files are written into.
-            prefix: Prefix for the generated files, defaulting to the R1 input's own
-                prefix.
-
-        Returns:
-            The reconciling :class:`PrepareStats` for the run.
-
-        Raises:
-            ValueError: If an R1 read is carried by no remaining read in R2. The first
-                pair is pulled before any output file is opened, so the wholesale
-                mismatch of an R2 belonging to another sample leaves no truncated
-                output behind; a read missing further into an otherwise matching R2
-                surfaces mid-run instead, once output is already flowing.
-        """
-        prefix = prefix or get_prefix(self.r1_fastq.filename)
-
-        r1_reads = self.r1_fastq.open_read_iterator(as_string=True)
-        r2_reads = self.r2_fastq.open_read_iterator(as_string=True)
-        pairs = iter_paired_reads(r1_reads, r2_reads)
-
-        # Pulled before anything is opened, because the first pair is the one whose
-        # failure is worth catching early: an R2 from another sample matches the first
-        # R1 read nowhere, so this `next()` walks the whole of R2 out and raises with
-        # no executor, no writer and no partial output file behind it. A read missing
-        # from an otherwise matching R2 can only surface where the pairing reaches it,
-        # mid-stream and with output already open, so this buys nothing for that case.
-        first_pair = next(pairs, None)
-        if first_pair is not None:
-            pairs = chain([first_pair], pairs)
-
-        output_path = Path(output_dir)
-        none_r1_path = output_path / f"{prefix}.none.r1.fastq.gz"
-        none_r2_path = output_path / f"{prefix}.none.r2.fastq.gz"
-        none_barcodes_path = output_path / f"{prefix}.none.barcodes.fastq.gz"
-        none_barcodes_layout_path = output_path / f"{prefix}.none.barcodes.json"
-
+    def _prepare_python(self, output_path: Path, prefix: str) -> PrepareCounts:
         with ExitStack() as stack:
+            # An early pairing or writer failure can leave both gzip readers
+            # suspended while the caller retains the exception traceback.
+            r1_reads = self.r1_fastq.open_read_iterator(as_string=True)
+            stack.callback(r1_reads.close)
+            r2_reads = self.r2_fastq.open_read_iterator(as_string=True)
+            stack.callback(r2_reads.close)
+            pairs = iter_paired_reads(r1_reads, r2_reads)
+
+            # Pulled before writers open, because the first pair is the one whose
+            # failure is worth catching early: an R2 from another sample matches the first
+            # R1 read nowhere, so this `next()` walks the whole of R2 out and raises with
+            # no executor, no writer and no partial output file behind it. A read missing
+            # from an otherwise matching R2 can only surface where the pairing reaches it,
+            # mid-stream and with output already open, so this buys nothing for that case.
+            first_pair = next(pairs, None)
+            if first_pair is not None:
+                pairs = chain([first_pair], pairs)
+
+            none_r1_path = output_path / f"{prefix}.none.r1.fastq.gz"
+            none_r2_path = output_path / f"{prefix}.none.r2.fastq.gz"
+            none_barcodes_path = output_path / f"{prefix}.none.barcodes.fastq.gz"
+
             none_r1_stream = stack.enter_context(GzipFile(str(none_r1_path)).open_write_stream())
             none_r2_stream = stack.enter_context(GzipFile(str(none_r2_path)).open_write_stream())
             none_barcodes_stream = stack.enter_context(
@@ -472,6 +405,88 @@ class ReadPreparer:
                     counts.add(batch_counts)
                     pbar.update(task, advance=batch_counts.total)
 
+        return counts
+
+    def prepare_reads(self, output_dir: str = ".", prefix: str | None = None) -> PrepareStats:
+        """Stream the paired reads, dispatch every one and write the output files.
+
+        Every input read is written exactly once, to exactly one output arm -- the scRNA
+        arm's three files for an unmatched read, or one target bucket's (R1, R2) pair for
+        a matched one -- unless its computed insert start has reached the end of the read,
+        in which case it is written nowhere at all and counted as ``insert_not_sequenced``
+        instead. That is this stage's one filtering case, and it exists because such a
+        read has nothing left past its cut: written out, it would be a zero-length record,
+        syntactically valid enough to clear every framing and length check and so to
+        desync the next reader that meets it rather than to be refused by it. Reads
+        written plus reads dropped therefore still reconciles with reads read -- the
+        three-term invariant :class:`PrepareStats` states and checks. The decision is
+        taken in the worker, where the cut is computed and the tallies are kept, so one
+        guard covers both arms instead of each arm answering it wherever its own writer
+        happens to run.
+
+        Report files are written once the run is over: the ``prepare_stats.txt`` report,
+        a ``detected_targets.txt`` giving the read count of just the arms and buckets
+        that actually received one, and one MultiQC file per payload, since MultiQC
+        builds one section out of one custom-content file and discards whatever a stage
+        nests inside it. The detected-targets file exists because the stats report tells
+        a machine nothing it can act on directly and the output directory tells it
+        nothing at all: every whitelisted target's bucket is opened below, so an absent
+        target still leaves a valid, empty bucket behind for a consumer to trip over,
+        and the counts are what that consumer sizes its fan-out from. A
+        ``none.barcodes.json`` layout sidecar is always written too, so a consumer can
+        locate the cell barcode and the UMI in the barcodes record without re-deriving
+        the chemistry.
+
+        Supported paired gzip inputs use the configured native stream. It stages the
+        five compressed files until all readers and writers finish. Other inputs use the
+        Python pool described below.
+
+        The Python driver opens a dynamic number of gzip writers: three fixed files plus
+        one (R1, R2) pair per entry in the chemistry's target index whitelist, all of
+        them held open for the whole run through a single :class:`~contextlib.ExitStack`
+        rather than a fixed `with` tuple, since the whitelist's size is not known until
+        the chemistry is resolved. Every one of those writers is entered before the
+        :class:`~concurrent.futures.ProcessPoolExecutor` that follows them, with no
+        exception: a `ProcessPoolExecutor` forks its workers on the first batch it is
+        handed, and a forked worker inherits the write end of every compressor's input
+        pipe that was already open at that point. A gzip writer entered AFTER the
+        executor would therefore never see its pipe closed by the workers that inherited
+        it, and closing it from the parent alone waits forever for a pipe some other
+        process still holds open. `ExitStack` unwinds in the reverse of entry order, so
+        entering the executor last is what makes it the first thing torn down -- releasing
+        every inherited pipe end before any writer is asked to finish -- on every exit
+        path, including the exception path a mismatched R1/R2 pair takes partway through
+        a run.
+
+        R2 never crosses into a worker process: `prepare_read` computes everything a
+        writer needs from R1 alone, so R2 is threaded around the pool instead, held in a
+        sidecar deque that `r1_batches_with_r2_sidecar` keeps aligned with the R1 batches
+        actually submitted. `map_batches_in_order` yields a batch's outcome only once it
+        has drained that batch's result, in the order the batches were submitted, so the
+        sidecar's next entry is always the R2 half belonging to the outcome just yielded.
+
+        Args:
+            output_dir: Directory the generated files are written into.
+            prefix: Prefix for the generated files, defaulting to the R1 input's own
+                prefix.
+
+        Returns:
+            The reconciling :class:`PrepareStats` for the run.
+
+        Raises:
+            ValueError: If an R1 read is carried by no remaining read in R2. The first
+                pair is pulled before any output file is opened, so the wholesale
+                mismatch of an R2 belonging to another sample leaves no truncated
+                output behind; a read missing further into an otherwise matching R2
+                surfaces mid-run instead, once output is already flowing.
+        """
+        prefix = prefix or get_prefix(self.r1_fastq.filename)
+
+        output_path = Path(output_dir)
+        none_barcodes_layout_path = output_path / f"{prefix}.none.barcodes.json"
+        counts = prepare_native(self, output_path, prefix)
+        if counts is None:
+            counts = self._prepare_python(output_path, prefix)
         stats = counts.to_stats()
 
         with (output_path / f"{prefix}.prepare_stats.txt").open("w") as report_file:

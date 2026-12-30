@@ -1959,6 +1959,8 @@ def prepare_pool_harness(monkeypatch: pytest.MonkeyPatch) -> PreparePoolHarness:
     Returns:
         The harness every stand-in records into.
     """
+    # The pool lifecycle tests exercise the Python driver directly.
+    monkeypatch.setenv("CARMACK_NATIVE_PREPARE_BIN", "0")
     harness = PreparePoolHarness()
     monkeypatch.setattr(read_preparer, "WORKER_PREPARER", None)
     monkeypatch.setattr(read_preparer, "ProcessPoolExecutor", harness.executor_factory)
@@ -3264,6 +3266,26 @@ class TestReadPreparerPoolWiring:
             batch_size=PREPARE_POOL_BATCH_SIZE,
         )
 
+    def test_writer_open_failure_closes_both_input_streams(
+        self, preparer: ReadPreparer, tmp_path: Path
+    ) -> None:
+        """Release both partially consumed readers even while a caller holds their iterators."""
+        first = preparer.r1_fastq.open_read_iterator(as_string=True)
+        second = preparer.r2_fastq.open_read_iterator(as_string=True)
+        try:
+            with (
+                mock.patch.object(preparer.r1_fastq, "open_read_iterator", return_value=first),
+                mock.patch.object(preparer.r2_fastq, "open_read_iterator", return_value=second),
+                mock.patch.object(GzipFile, "open_write_stream", side_effect=OSError("writer")),
+                pytest.raises(OSError, match="writer"),
+            ):
+                preparer.prepare_reads(str(tmp_path), "sample")
+            assert_that(next(first, None)).is_none()
+            assert_that(next(second, None)).is_none()
+        finally:
+            first.close()
+            second.close()
+
     def test_all_writer_opens_precede_the_executor_enter_and_all_closes_follow_the_executor_exit_and_shutdown(
         self, preparer: ReadPreparer, prepare_pool_harness: PreparePoolHarness, tmp_path: Path
     ) -> None:
@@ -4204,3 +4226,130 @@ class TestMateLookup:
         right = (f"{name} 2:N:0" if name else "\t", "T", "I")
         with mock.patch.object(ReadAnnotation, "parse", side_effect=AssertionError):
             assert_that(list(iter_paired_reads([left], [right]))).is_equal_to([(left, right)])
+
+
+class TestNativePairing:
+    @pytest.mark.parametrize("chemistry", SHIPPED_CHEMISTRIES)
+    def test_matches_both_arms_and_skips_unused_mates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chemistry: str
+    ) -> None:
+        binary = os.getenv("CARMACK_NATIVE_PREPARE_BIN")
+        if not binary or binary == "0":
+            pytest.skip("requires native paired streaming")
+        definition = ChemistryFactory.get_chemistry(chemistry)
+        target = next(iter(definition.tgidx_whitelist()))
+        left, right = make_prepare_records(
+            [("rna", None), ("target", target), ("dup", target), ("dup", None)],
+            definition.tgidx_right_anchor().length,
+        )
+        right.insert(1, build_r2_read("skipped"))
+        right.append(build_r2_read("unused"))
+        first = tmp_path / "left.fastq.gz"
+        second = tmp_path / "right.fastq.gz"
+        write_fastq(first, left)
+        write_fastq(second, right)
+        ref = tmp_path / "ref"
+        alt = tmp_path / "native"
+        ref.mkdir()
+        alt.mkdir()
+        monkeypatch.setenv("CARMACK_NATIVE_PREPARE_BIN", "0")
+        expected = ReadPreparer(str(first), str(second), chemistry).prepare_reads(
+            str(ref), "reads"
+        )
+        monkeypatch.setenv("CARMACK_NATIVE_PREPARE_BIN", binary)
+        with mock.patch.object(read_preparer, "ProcessPoolExecutor", side_effect=AssertionError):
+            actual = ReadPreparer(str(first), str(second), chemistry).prepare_reads(
+                str(alt), "reads"
+            )
+        assert_that(actual).is_equal_to(expected)
+        assert_that(sorted(p.name for p in alt.iterdir())).is_equal_to(
+            sorted(p.name for p in ref.iterdir())
+        )
+        for p in ref.iterdir():
+            other = alt / p.name
+            if p.suffix == ".gz":
+                assert_that(gzip.decompress(other.read_bytes())).is_equal_to(
+                    gzip.decompress(p.read_bytes())
+                )
+            else:
+                assert_that(strip_report_run_details(other.read_text())).is_equal_to(
+                    strip_report_run_details(p.read_text())
+                )
+
+    def test_missing_partner_keeps_existing_outputs(self, tmp_path: Path) -> None:
+        if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
+            pytest.skip("requires native paired streaming")
+        left, right = make_prepare_records([("one", None), ("two", None)], 0)
+        first = tmp_path / "left.fastq.gz"
+        second = tmp_path / "right.fastq.gz"
+        write_fastq(first, left)
+        write_fastq(second, right[:1])
+        old = none_r1_path(tmp_path, "out")
+        old.write_bytes(b"previous")
+        with pytest.raises(ValueError, match="two"):
+            ReadPreparer(str(first), str(second), CHEMISTRY).prepare_reads(str(tmp_path), "out")
+        assert_that(old.read_bytes()).is_equal_to(b"previous")
+
+    def test_crc_failure_after_last_pair_is_fatal(self, tmp_path: Path) -> None:
+        if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
+            pytest.skip("requires native paired streaming")
+        left, right = make_prepare_records([("keep", None)], 0)
+        first, second = tmp_path / "a.gz", tmp_path / "b.gz"
+        write_fastq(first, left)
+        write_fastq(second, right + [build_r2_read("discard")])
+        damaged = bytearray(second.read_bytes())
+        damaged[-8] ^= 1
+        second.write_bytes(damaged)
+        with pytest.raises(RuntimeError, match="Decompression failed"):
+            ReadPreparer(str(first), str(second), CHEMISTRY).prepare_reads(str(tmp_path), "out")
+        assert_that(list(tmp_path.glob("out.*"))).is_empty()
+
+    def test_short_inserts_and_ambiguous_bases(self, tmp_path: Path) -> None:
+        if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
+            pytest.skip("requires native paired streaming")
+        first, second = tmp_path / "left.gz", tmp_path / "right.gz"
+        left, right = make_prepare_records([("short", None), ("absent", None)], 0)
+        records = []
+        for (header, seq, quality), insert in zip(left, ["N", ""], strict=True):
+            stop = len(seq) - len(INSERT_SEQ)
+            records.append((header, seq[:stop] + insert, quality[: stop + len(insert)]))
+        write_fastq(first, records)
+        write_fastq(second, right)
+        with mock.patch.object(read_preparer, "ProcessPoolExecutor", side_effect=AssertionError):
+            stats = ReadPreparer(str(first), str(second), CHEMISTRY).prepare_reads(
+                str(tmp_path), "out"
+            )
+        assert_that(stats.insert_not_sequenced).is_equal_to(1)
+        assert_that(read_fastq(none_r1_path(tmp_path, "out"))[0][1]).is_equal_to("N")
+
+    @pytest.mark.parametrize("damaged", [False, True])
+    def test_parser_replay_checks_unused_mate_tail(self, tmp_path: Path, damaged: bool) -> None:
+        if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
+            pytest.skip("requires native paired streaming")
+        left, right = make_prepare_records([("keep", None)], 0)
+        header, sequence, quality = left[0]
+        # A tab requires the general parser. Only the first mate is needed for pairing.
+        left[0] = (header.replace(" ", "\t", 1), sequence, quality)
+        first, second = tmp_path / "a.gz", tmp_path / "b.gz"
+        write_fastq(first, left)
+        write_fastq(second, right + [build_r2_read("unused")] * 32768)
+        if damaged:
+            data = bytearray(second.read_bytes())
+            data[-8] ^= 1
+            second.write_bytes(data)
+
+        previous = none_r1_path(tmp_path, "out")
+        previous.write_bytes(b"previous")
+        preparer = ReadPreparer(str(first), str(second), CHEMISTRY, n_workers=1)
+        with mock.patch.object(
+            ReadPreparer, "_prepare_python", autospec=True, side_effect=ReadPreparer._prepare_python
+        ) as replay:
+            if damaged:
+                with pytest.raises(RuntimeError, match="Decompression failed"):
+                    preparer.prepare_reads(str(tmp_path), "out")
+                assert_that(previous.read_bytes()).is_equal_to(b"previous")
+                assert_that(list(tmp_path.glob("out.*"))).is_equal_to([previous])
+            else:
+                preparer.prepare_reads(str(tmp_path), "out")
+                assert_that(read_fastq(previous)).is_length(1)
+            replay.assert_called_once()

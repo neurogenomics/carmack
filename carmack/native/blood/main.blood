@@ -1139,6 +1139,14 @@ pub fn main() -> u8 {
             }
             return 0u8
         }
+        if args.len() == 3u64 && args[0] == "prepare-reads" {
+            run_prepare(args[1], args[2]) catch {
+                std.Malformed { .. } => { return 4u8 }
+                std.json.Bad { .. } => { return 2u8 }
+                std.sys.IoError { .. } => { return 1u8 }
+            }
+            return 0u8
+        }
         if args.len() == 0u64 || args[0] != "extract-barcodes" {
             std.sys.Stdio.eprintln("usage: carmack-blood extract-barcodes --spec SPEC.json --input IN.fastq|- --out-all PATH --out-valid PATH --out-annotated PATH --summary PATH [--fast] [--fifo] [--threads N] [--chunk-reads N]")
             return 2u8

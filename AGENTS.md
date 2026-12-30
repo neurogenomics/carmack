@@ -35,3 +35,10 @@ header paths as described in the UMI extraction section of the development guide
 
 Target assignment shares the annotation stream with UMI extraction. Test both native and
 Python paths when changing the stream. See the target assignment notes in the development guide.
+
+For paired preparation, rebuild the native executable alongside the Python wrapper. Verify
+both input streams and all five output streams using inherited descriptors on macOS and Linux.
+Check gzip trailers after parser replay, including unused R2 tails. Follow the native paired
+preparation section of the development guide. Keep Python pool lifecycle tests on the general
+driver even when the native path is available. Check that early failures release both readers
+before the caller discards the traceback.
