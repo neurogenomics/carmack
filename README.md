@@ -59,6 +59,11 @@ The commands are grouped in `--help`: the user-facing processing stages
 The read-level stages take a `--chemistry`/`-c` name that selects the read layout and
 whitelists shipped in `carmack/data/`.
 
+`bam-tag-deduplicate` expects an indexed, coordinate-sorted BAM. Within each
+reference and start position it keeps the first record for each signed template
+length, barcode and optional corrected UMI. It releases those keys when the
+coordinate changes. The barcode and UMI maps still cover the input.
+
 These options apply to every command and go before the command name:
 
 | Option | Effect |

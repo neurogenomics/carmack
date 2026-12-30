@@ -25,3 +25,4 @@ docs go is in `docs/development.md` ("Documentation").
 - Keep CLI help and version independent of plotting and cell calling imports.
   Run the fresh-interpreter checks in `tests/test_cli.py` when changing dispatch.
 - Use the shared progress_bar factory for stage displays. Test normal, verbose and hidden runs in tests/test_cli.py, including restoration after errors.
+- Preserve coordinate order, signed template lengths and missing UMI handling in BAM tagging. Run tests/test_tagging_deduplication.py before the full suite.

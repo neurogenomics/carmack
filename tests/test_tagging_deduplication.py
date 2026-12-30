@@ -1,5 +1,6 @@
 import csv
 import os
+from pathlib import Path
 
 import pysam
 import pytest
@@ -342,3 +343,63 @@ class TestTagDedup:
         # READ05 (missing from the map) still survives dedup.
         names = [row[0] for row in self._dedup_summary(files["bam_dedup_file"])]
         assert_that(names).contains(READ05)
+
+
+class TestPositionGroups:
+    """Compare interleaved keys at the same coordinate and across contigs."""
+
+    @pytest.mark.parametrize("use_map", [False, True])
+    def test_first_seen_per_key(self, tmp_path: Path, use_map: bool) -> None:
+        path = str(tmp_path / "input.bam")
+        header = pysam.AlignmentHeader.from_references(["a", "empty", "b"], [1000] * 3)
+        # Name, reference, start, signed template length, barcode and corrected UMI.
+        records = [
+            ("first", 0, 0, 40, "ACN", "AG"),
+            ("cell", 0, 0, 40, "GTT", "AG"),
+            ("sign", 0, 0, -40, "ACN", "AG"),
+            ("same", 0, 0, 40, "ACN", "AG"),
+            ("other", 0, 0, 40, "ACN", "TG"),
+            ("absent", 0, 0, 40, "ACN", None),
+            ("again", 0, 0, 40, "ACN", None),
+            ("position", 0, 2, 40, "ACN", "AG"),
+            ("contig", 2, 2, 40, "ACN", "AG"),
+            ("repeat", 2, 2, 40, "ACN", "AG"),
+        ]
+        barcodes = tmp_path / "barcodes.csv"
+        mapping = tmp_path / "map.tsv"
+        with (
+            pysam.AlignmentFile(path, "wb", header=header) as output,
+            barcodes.open("w") as cells,
+            mapping.open("w") as umis,
+        ):
+            for name, ref, start, size, cell, umi in records:
+                read = pysam.AlignedSegment(header)
+                read.query_name = name
+                read.reference_id = ref
+                read.reference_start = start
+                read.template_length = size
+                read.flag = 65
+                read.query_sequence = "ACTG"
+                read.cigarstring = f"{len(read.query_sequence)}M"
+                output.write(read)
+                cells.write(f"{name},{cell}\n")
+                if umi is not None:
+                    raw = "AT" if name == "same" else umi
+                    umis.write(f"{name}\t{cell}\t{raw}\t{umi}\n")
+        pysam.index(path)
+        engine = TagDedup(path, path + ".bai", str(barcodes), str(mapping) if use_map else None)
+        engine.tag_dedup_reads(True, str(tmp_path), "out")
+        duplicates = {"same", "again", "repeat"}
+        if not use_map:
+            duplicates.update(["other", "absent"])
+        expected = [(row[0], int(row[0] in duplicates)) for row in records]
+        with pysam.AlignmentFile(str(tmp_path / "out.tagged.bam")) as tagged:
+            observed = [(r.query_name, r.get_tag("DU")) for r in tagged.fetch()]
+        assert_that(observed).is_equal_to(expected)
+        with pysam.AlignmentFile(str(tmp_path / "out.dedup.tagged.bam")) as filtered:
+            kept = [r.query_name for r in filtered.fetch()]
+        assert_that(kept).is_equal_to([name for name, duplicate in expected if not duplicate])
+        with (tmp_path / "out.dedup.stats_mqc.log").open() as log:
+            assert_that(list(csv.reader(log))[-1]).is_equal_to(
+                [str(len(kept)), str(len(duplicates))]
+            )
