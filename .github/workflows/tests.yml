@@ -46,3 +46,15 @@ jobs:
 
       - name: Run the suite
         run: docker run --rm carmack:test
+
+  large-files:
+    name: Check tracked file sizes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: pre-commit/action@v3.0.1
+        with:
+          extra_args: check-added-large-files --all-files

@@ -26,6 +26,7 @@ scripts = { "carmack" = "carmack.__main__:run_carmack" }
 dev = [
     "black",
     "isort",
+    "pre-commit",
     "pylint",
     "ruff"
 ]

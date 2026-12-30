@@ -25,6 +25,18 @@ using the config in `pyproject.toml`. Install the dev tools with
 `pip install -e ".[dev]"`. Skip it for a single commit with
 `git commit --no-verify`.
 
+## Large file check
+
+CI enforces a 1 MB limit on tracked files via `check-added-large-files`
+(`.pre-commit-config.yaml`), with an explicit allowlist for the three existing
+BAM/BAI fixtures over 1 MB. Because `.githooks/pre-commit` only runs `isort` and
+`black`, this size check runs automatically in CI rather than on local commits;
+run it manually (after `pip install -e ".[dev]"`) with:
+
+```sh
+pre-commit run check-added-large-files --all-files
+```
+
 ## Code style
 
 `black` (line length 99) and `isort` (black profile) format the code; `ruff` lints it. All
