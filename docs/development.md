@@ -134,7 +134,21 @@ The native program processes bounded batches in order and returns the read count
 the extraction statistics. For gzip and plain files, construction checks only the first
 record for emptiness. Explicitly reading the total or requesting the Python batch size
 before extraction can still require a full pass. LZ4 retains the initial count.
-Read preparation runs in Python.
+All four native stages share the FASTQ reader. It ignores blank lines between records,
+trims trailing ASCII whitespace and permits a final quality line without a newline.
+Each record must have an identifier after `@`, a `+` separator and equal sequence and
+quality lengths. A missing final quality line is an error, even after a complete batch.
+The native process returns status 5 on a framing error. Its caller raises `ValueError`
+instead of retrying a malformed record with the general annotation parser. Status 4
+remains reserved for supported Python replay. The annotation wrapper checks the
+first record before parsing its header and checks the full input before replay. Rebuild the binary and update the
+wrappers together. Only use output files from a successful command, as a failed
+barcode stream can leave partial output files.
+
+With all four native variables set to the rebuilt binary, run
+`python -m pytest tests/test_native_backend.py -k NativeFraming` to exercise both
+compressed and uncompressed barcode inputs and the downstream stages. Run the
+read preparation tests below to check unused mates after a successful match.
 
 ### UMI extraction
 
@@ -171,7 +185,9 @@ The image sets `CARMACK_NATIVE_PREPARE_BIN` to the same executable. Set this var
 `0` to use the Python pool, or to the local build path when testing a source checkout.
 The native path takes paired gzip streams with a single target, a homopolymer after the
 UMI and a fixed-length flank after the target. Python supplies the layout and writes the
-reports. Other layouts use the general driver. Unusual annotations and failed mate searches
+reports. Other layouts use the general driver. A matched read must carry its UMI tag even
+when the insert was not sequenced. Reject empty values as well. Check the barcode sequence
+and quality lengths before writing unmatched records. Unusual annotations and failed mate searches
 are replayed in an isolated directory with Python for its normal parsing and errors.
 
 The paired stream inherits seven anonymous POSIX pipes from Python, two for gzip readers
@@ -179,8 +195,8 @@ and five for compressors. The native reader takes ownership of the child descrip
 directly. This avoids reopening pipe paths through `/dev/fd` on macOS. Rebuild the
 binary with the matching Python checkout because the layout now carries descriptor
 numbers. A missing mate or a failed codec must leave existing FASTQs intact. If replay
-succeeds after an input reader stopped early, `gzip -t` checks that stream to its trailer
-before any staged FASTQs replace existing files. Python closes both input iterators on
+succeeds, both inputs are checked for valid records and intact gzip trailers before
+any staged FASTQs replace existing files. This includes unmatched trailing mates. Python closes both input iterators on
 every exit, including a failed first pairing or a writer that could not start.
 
 Run `blood test` in `carmack/native/blood`. From the repository root run

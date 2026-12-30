@@ -12,7 +12,7 @@ priv fn stream() -> ReadStream {
     ReadStream { buf: std.bytes.Bytes.with_capacity(262144u64), spans: [], index: 0u64, used: 0u64, eof: false }
 }
 
-priv fn next_read(fd: std.os.Fd, mut s: ReadStream) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn next_read(fd: std.os.Fd, mut s: ReadStream) -> bool needs { std.sys.Fs } fails { std.sys.IoError, InvalidFastq } {
     while s.index >= s.spans.len() {
         if s.eof { return false }
         s.buf.consume(s.used)
@@ -144,7 +144,15 @@ priv fn dispatch_pair(layout: PrepareLayout, h: [u8], id: u64, seq: [u8], qual: 
         cut = carmack_blood.tgidx.locate_anchor_run(seq, pos.end, layout.base, layout.minimum).end
     }
     out.total += 1u64
-    if cut >= seq.len() { return }
+    if cut >= seq.len() {
+        // Matched reads must carry a UMI even if there is no insert to write.
+        if matched {
+            let umi = tag(h, id, layout.parts[last].name.view_of())
+            // Both absent and explicitly empty fields have zero width.
+            if umi.start == umi.end { fail std.Malformed { at: id } }
+        }
+        return
+    }
     out.bases.clear()
     out.qualities.clear()
     if matched {
@@ -154,7 +162,9 @@ priv fn dispatch_pair(layout: PrepareLayout, h: [u8], id: u64, seq: [u8], qual: 
     for i in 0..layout.parts.len() {
         let part = layout.parts[i]
         let value = tag(h, id, part.name.view_of())
-        if value.start == 0u64 { fail std.Malformed { at: id } }
+        if value.start == 0u64 || (i == last && value.start == value.end) {
+            fail std.Malformed { at: id }
+        }
         if matched && i == last { out.bases.push_str("|UR=") }
         out.bases.push_bytes(h[value.start..value.end])
         if !matched {
@@ -168,6 +178,7 @@ priv fn dispatch_pair(layout: PrepareLayout, h: [u8], id: u64, seq: [u8], qual: 
         fastq(mut out.target2, out.bases.view_of(), mate, mate_qual)
         out.matched += 1u64
     } else {
+        if out.bases.len() != out.qualities.len() { fail std.Malformed { at: id } }
         fastq(mut out.rna1, h[..id], seq[cut..], qual[cut..])
         fastq(mut out.rna2, h[..id], mate, mate_qual)
         fastq(mut out.barcodes, h[..id], out.bases.view_of(), out.qualities.view_of())
@@ -194,7 +205,7 @@ priv fn valid_pipes(pipes: [u64; 7]) -> bool {
     true
 }
 
-priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, InvalidFastq } {
     let raw = std.sys.Fs.read_regular_bounded(spec, 1048576u64)?
     let root = std.json.Cursor.new(raw.view_of())
     let parts: Vec<Part> = []
@@ -264,11 +275,8 @@ priv fn run_prepare(spec: str, summary: str) needs { std.sys.Fs } fails { std.sy
         flush(d, mut out.target1, false)?
         flush(e, mut out.target2, false)?
     }
-    // The unmatched suffix must still reach the gzip trailer.
-    while !right.eof {
-        right.buf.clear()
-        right.eof = std.sys.Fs.read_some(r2, mut right.buf)? == 0u64
-    }
+    // Validate the unused suffix independently of where the last matched buffer ended.
+    while next_read(r2, mut right)? {}
     flush(a, mut out.rna1, true)?
     flush(b, mut out.rna2, true)?
     flush(c, mut out.barcodes, true)?

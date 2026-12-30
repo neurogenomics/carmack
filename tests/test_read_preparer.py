@@ -2987,6 +2987,154 @@ class TestPrepareReadBatchWithDrops:
         ).is_equal_to(["dropped-here"])
 
 
+class TestPrepareUmiValues:
+    """Exercise the actual writers with missing, explicitly empty and valid UMI tags."""
+
+    @pytest.mark.parametrize("chemistry", SHIPPED_CHEMISTRIES)
+    @pytest.mark.parametrize(
+        ("matched", "insert", "tag", "diagnostic"),
+        [
+            (True, "N", "", "carries no 'UMI' tag"),
+            (True, "", "", "carries no 'UMI' tag"),
+            (True, "N", "UMI=", "carries an empty 'UMI' tag"),
+            (True, "", "UMI=", "carries an empty 'UMI' tag"),
+            (False, "N", "", "is missing the expected 'UMI' tag"),
+            (False, "N", "UMI=", "carries an empty 'UMI' tag"),
+            (False, "", "", None),
+            (False, "", "UMI=", None),
+        ],
+    )
+    def test_invalid_tag_precedes_writes_but_unmatched_drops_need_only_the_span(
+        self,
+        tmp_path: Path,
+        chemistry: str,
+        matched: bool,
+        insert: str,
+        tag: str,
+        diagnostic: str | None,
+    ) -> None:
+        """Change only the terminal annotation, leaving sequence and UMI position intact."""
+        definition = ChemistryFactory.get_chemistry(chemistry)
+        target = next(iter(definition.tgidx_whitelist())) if matched else None
+        left, right = make_prepare_records_with_inserts(
+            [("probe", target, insert)], definition.tgidx_right_anchor().length
+        )
+        header, seq, qual = left[0]
+        tokens = [token for token in header.split() if not token.startswith("UMI=")]
+        if tag:
+            tokens.append(tag)
+        left[0] = (" ".join(tokens), seq, qual)
+        first, second = tmp_path / "left.gz", tmp_path / "right.gz"
+        write_fastq(first, left)
+        write_fastq(second, right)
+        preparer = ReadPreparer(str(first), str(second), chemistry)
+
+        if diagnostic is None:
+            stats = preparer.prepare_reads(str(tmp_path), OUT_PREFIX)
+            assert_that(stats.insert_not_sequenced).is_equal_to(1)
+        else:
+            with pytest.raises(ValueError) as excinfo:
+                preparer.prepare_reads(str(tmp_path), OUT_PREFIX)
+            assert_that(str(excinfo.value)).is_equal_to(f"Read 'probe' {diagnostic}")
+            assert_that(prepare_stats_path(tmp_path, OUT_PREFIX).exists()).is_false()
+        for path in tmp_path.glob(f"{OUT_PREFIX}.*.fastq.gz"):
+            assert_that(gzip.decompress(path.read_bytes())).is_empty()
+
+    @pytest.mark.parametrize("chemistry", SHIPPED_CHEMISTRIES)
+    @pytest.mark.parametrize("corruption", ["short", "long", "multibyte", "quality"])
+    def test_unmatched_barcode_requires_equal_ascii_widths(
+        self, tmp_path: Path, chemistry: str, corruption: str
+    ) -> None:
+        """A character-count check alone cannot guarantee valid FASTQ byte lengths."""
+        definition = ChemistryFactory.get_chemistry(chemistry)
+        left, right = make_prepare_records_with_inserts(
+            [("probe", None, "N")], definition.tgidx_right_anchor().length
+        )
+        header, seq, qual = left[0]
+        tokens = header.split()
+        key = definition.umi_component().name + "="
+        (tag,) = [token for token in tokens if token.startswith(key)]
+        if corruption == "quality":
+            position = next(t for t in tokens if t.startswith(key[:-1] + "_POS="))
+            start = int(position.split("=")[1].split(":")[0])
+            qual = qual[:start] + "\u00e9" + qual[start + 1 :]
+        elif corruption == "multibyte":
+            tokens[tokens.index(tag)] = tag[:-1] + "\u00e9"
+        else:
+            tokens[tokens.index(tag)] = tag[:-1] if corruption == "short" else tag + "N"
+        left[0] = (" ".join(tokens), seq, qual)
+        first, second = tmp_path / "left.gz", tmp_path / "right.gz"
+        write_fastq(first, left)
+        write_fastq(second, right)
+
+        with pytest.raises(ValueError, match="barcode|FASTQ|quality"):
+            ReadPreparer(str(first), str(second), chemistry).prepare_reads(
+                str(tmp_path), OUT_PREFIX
+            )
+        assert_that(prepare_stats_path(tmp_path, OUT_PREFIX).exists()).is_false()
+        for path in tmp_path.glob(f"{OUT_PREFIX}.*.fastq.gz"):
+            assert_that(gzip.decompress(path.read_bytes())).is_empty()
+
+    @pytest.mark.parametrize(
+        ("target", "diagnostic"),
+        [(TGIDX_VALUE, "carries no 'UMI' tag"), (None, "is missing the expected 'BC3' tag")],
+    )
+    def test_missing_barcode_and_umi_keep_the_original_diagnostic(
+        self, tmp_path: Path, target: str | None, diagnostic: str
+    ) -> None:
+        """The two arms have different validation orders when several tags are missing."""
+        definition = ChemistryFactory.get_chemistry(CHEMISTRY)
+        left, right = make_prepare_records(
+            [("probe", target)], definition.tgidx_right_anchor().length
+        )
+        header, seq, qual = left[0]
+        tokens = [t for t in header.split() if not t.startswith(("BC3=", "UMI="))]
+        left[0] = (" ".join(tokens), seq, qual)
+        first, second = tmp_path / "left.gz", tmp_path / "right.gz"
+        write_fastq(first, left)
+        write_fastq(second, right)
+        with pytest.raises(ValueError) as excinfo:
+            ReadPreparer(str(first), str(second), CHEMISTRY).prepare_reads(
+                str(tmp_path), OUT_PREFIX
+            )
+        assert_that(str(excinfo.value)).is_equal_to(f"Read 'probe' {diagnostic}")
+
+    @pytest.mark.parametrize("chemistry", SHIPPED_CHEMISTRIES)
+    def test_retained_mates_and_barcodes_have_consistent_records(
+        self, tmp_path: Path, chemistry: str
+    ) -> None:
+        """Check FASTQ framing independently of the production reader on both arms."""
+        definition = ChemistryFactory.get_chemistry(chemistry)
+        target = next(iter(definition.tgidx_whitelist()))
+        left, right = make_prepare_records_with_inserts(
+            [("rna", None, "N"), ("tip", target, "N")], definition.tgidx_right_anchor().length
+        )
+        first, second = tmp_path / "left.gz", tmp_path / "right.gz"
+        write_fastq(first, left)
+        write_fastq(second, right)
+        ReadPreparer(str(first), str(second), chemistry).prepare_reads(str(tmp_path), OUT_PREFIX)
+
+        paths = [
+            none_r1_path(tmp_path, OUT_PREFIX),
+            none_r2_path(tmp_path, OUT_PREFIX),
+            none_barcodes_path(tmp_path, OUT_PREFIX),
+            target_r1_path(tmp_path, OUT_PREFIX, target),
+            target_r2_path(tmp_path, OUT_PREFIX, target),
+        ]
+        records = []
+        for path in paths:
+            [(header, seq, plus, qual)] = read_fastq(path)
+            assert_that(plus).is_equal_to("+")
+            assert_that(seq).is_not_empty().is_length(len(qual))
+            records.append((header, seq))
+        rna1, rna2, barcode, tip1, tip2 = records
+        assert_that([rna1[0], rna2[0], barcode[0]]).contains_only("@rna")
+        assert_that(barcode[1]).ends_with(DEFAULT_UMI)
+        assert_that(tip1[0]).is_equal_to(tip2[0]).starts_with("@tip|").ends_with(
+            f"|UR={DEFAULT_UMI}"
+        )
+
+
 class TestReadPreparerDropsKeepTheArmsInRegister:
     """Whole `prepare_reads()` runs whose input carries reads with no sequenced insert.
 
@@ -4304,6 +4452,34 @@ class TestNativePairing:
             ReadPreparer(str(first), str(second), CHEMISTRY).prepare_reads(str(tmp_path), "out")
         assert_that(list(tmp_path.glob("out.*"))).is_empty()
 
+    @pytest.mark.parametrize("chemistry", SHIPPED_CHEMISTRIES)
+    @pytest.mark.parametrize("insert", ["", "N"])
+    def test_matched_read_without_umi_fails_before_insert_drop(
+        self, tmp_path: Path, chemistry: str, insert: str
+    ) -> None:
+        native = os.getenv("CARMACK_NATIVE_PREPARE_BIN") not in (None, "", "0")
+        definition = ChemistryFactory.get_chemistry(chemistry)
+        target = next(iter(definition.tgidx_whitelist()))
+        left, right = make_prepare_records_with_inserts(
+            [("good", target, "A"), ("missing", target, insert)],
+            definition.tgidx_right_anchor().length,
+        )
+        header, seq, qual = left[-1]
+        header = " ".join(token for token in header.split() if not token.startswith("UMI="))
+        left[-1] = header, seq, qual
+        first, second = tmp_path / "left.gz", tmp_path / "right.gz"
+        write_fastq(first, left)
+        write_fastq(second, right)
+        previous = none_r1_path(tmp_path, "out")
+        if native:
+            previous.write_bytes(b"previous")
+
+        with pytest.raises(ValueError, match="^Read 'missing' carries no 'UMI' tag$"):
+            ReadPreparer(str(first), str(second), chemistry).prepare_reads(str(tmp_path), "out")
+        if native:
+            assert_that(previous.read_bytes()).is_equal_to(b"previous")
+            assert_that(list(tmp_path.glob("out.*"))).is_equal_to([previous])
+
     def test_short_inserts_and_ambiguous_bases(self, tmp_path: Path) -> None:
         if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
             pytest.skip("requires native paired streaming")
@@ -4353,3 +4529,26 @@ class TestNativePairing:
                 preparer.prepare_reads(str(tmp_path), "out")
                 assert_that(read_fastq(previous)).is_length(1)
             replay.assert_called_once()
+
+    @pytest.mark.parametrize("replay", [True, False])
+    def test_rejects_incomplete_unused_mate_outside_first_buffer(
+        self, tmp_path: Path, replay: bool
+    ) -> None:
+        if os.getenv("CARMACK_NATIVE_PREPARE_BIN") in (None, "", "0"):
+            pytest.skip("requires native paired streaming")
+        left, right = make_prepare_records([("keep", None)], 0)
+        if replay:
+            header, sequence, quality = left[0]
+            left[0] = (header.replace(" ", "\t", 1), sequence, quality)
+        first, second = tmp_path / "a.gz", tmp_path / "b.gz"
+        write_fastq(first, left)
+        write_fastq(second, right + [build_r2_read("unused")] * 32768)
+        with gzip.open(second, "ab") as stream:
+            stream.write(b"@incomplete\nACGT\n+\n")
+        previous = none_r1_path(tmp_path, "out")
+        previous.write_bytes(b"previous")
+        preparer = ReadPreparer(str(first), str(second), CHEMISTRY, n_workers=1)
+        with pytest.raises(ValueError, match="FASTQ"):
+            preparer.prepare_reads(str(tmp_path), "out")
+        assert_that(previous.read_bytes()).is_equal_to(b"previous")
+        assert_that(list(tmp_path.glob("out.*"))).is_equal_to([previous])

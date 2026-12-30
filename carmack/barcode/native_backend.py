@@ -296,6 +296,8 @@ def run_native_extract_barcodes(
             _, native_err = native_proc.communicate()
             # An early rejection may also close the input pipe on the decompressor.
             # Report the cause before its secondary broken-pipe error.
+            if native_proc.returncode == 5:
+                raise ValueError(f"Invalid FASTQ record in {input_fastq!r}")
             if native_proc.returncode == 3:
                 raise ValueError(native_err.decode("utf-8", errors="replace").strip())
             decomp_err = b""
