@@ -5,6 +5,9 @@ Common utility functions for Carmack.
 import hashlib
 import io
 import logging
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from os import cpu_count, path
 from pathlib import Path
 
@@ -94,10 +97,36 @@ def get_cpu_count(reserve: int = 1) -> int:
     return max(1, cpus - reserve)
 
 
-def progress_bar(unit: str, **kwargs) -> Progress:
-    """
-    Create a rich.progress.Progress progress bar with a custom bar format.
-    """
+_hide_progress = ContextVar("hide_progress", default=False)
+
+
+@contextmanager
+def progress_settings(*, hidden: bool) -> Iterator[None]:
+    """Scope progress visibility to one command, including its error paths."""
+    token = _hide_progress.set(hidden)
+    try:
+        yield
+    finally:
+        _hide_progress.reset(token)
+
+
+class _QuietProgress:
+    """Skip both the live display and Rich's per-record timing history."""
+
+    def add_task(self, description: str, *, total: int | None) -> int:
+        return 0
+
+    def advance(self, task: int) -> None:
+        pass
+
+    def update(self, task: int, *, advance: int) -> None:
+        pass
+
+
+def progress_bar(unit: str, **kwargs: object) -> AbstractContextManager[Progress | _QuietProgress]:
+    """Show the stage progress unless the current command suppressed it."""
+    if _hide_progress.get():
+        return nullcontext(_QuietProgress())
     custom_progress = Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),

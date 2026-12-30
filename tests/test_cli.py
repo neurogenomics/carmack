@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -497,3 +498,44 @@ class TestCli(unittest.TestCase):
         self.assertIn("split-bam", result.output)
         self.assertIn("call-cells", result.output)
         self.assertIn("linear-dedup", result.output)
+
+
+class TestProgress:
+    """A quiet command must only change the display for its own invocation."""
+
+    @staticmethod
+    def _run(out: Path, flags: list[str], *, missing: bool = False) -> str:
+        out.mkdir()
+        bam = (
+            "tests/data/linear_dedup_fixture_missing_cb.bam" if missing else LINEAR_DEDUP_BAM_PATH
+        )
+        args = [*flags, "linear-dedup", bam, bam + ".bai", "--output_dir", str(out)]
+        # Each invocation owns its console, including after the command fails.
+        with mock.patch.object(carmack.__main__.log, "handlers", []):
+            result = CliRunner().invoke(carmack.__main__.carmack_cli, args)
+        if missing:
+            assert_that(result.exception).is_instance_of(ValueError)
+        else:
+            assert_that(result.exit_code).is_equal_to(0)
+        return result.stdout
+
+    @pytest.mark.parametrize(
+        "flags", [["--hide-progress"], ["--verbose"], ["-v", "--hide-progress"]]
+    )
+    def test_quiet_and_visible_runs(self, tmp_path: Path, flags: list[str]) -> None:
+        quiet, visible = tmp_path / "quiet", tmp_path / "visible"
+        stopped = self._run(quiet, flags)
+        shown = self._run(visible, [])
+        for label in ("Deduplicating reads", "Writing deduplicated reads"):
+            assert_that(shown).contains(label)
+            assert_that(stopped).does_not_contain(label)
+        outputs = {file.name: file.read_bytes() for file in visible.iterdir()}
+        assert_that(outputs).is_length(6)
+        assert_that({file.name: file.read_bytes() for file in quiet.iterdir()}).is_equal_to(
+            outputs
+        )
+
+    def test_failed_quiet_run_restores_progress(self, tmp_path: Path) -> None:
+        self._run(tmp_path / "failed", ["--hide-progress"], missing=True)
+        shown = self._run(tmp_path / "next", [])
+        assert_that(shown).contains("Writing deduplicated reads")

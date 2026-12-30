@@ -24,3 +24,4 @@ docs go is in `docs/development.md` ("Documentation").
   `ReadAnnotation.parse` and run the read-preparer and golden tests.
 - Keep CLI help and version independent of plotting and cell calling imports.
   Run the fresh-interpreter checks in `tests/test_cli.py` when changing dispatch.
+- Use the shared progress_bar factory for stage displays. Test normal, verbose and hidden runs in tests/test_cli.py, including restoration after errors.

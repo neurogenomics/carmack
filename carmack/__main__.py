@@ -20,7 +20,7 @@ from carmack.prepare_reads.read_preparer import ReadPreparer
 from carmack.split_reads.split_reads import BamSplitter
 from carmack.tag_dedup.tag_dedup import TagDedup
 from carmack.umi.umi_extractor import UmiExtractor
-from carmack.utils import format_duration, get_bai, get_cpu_count
+from carmack.utils import format_duration, get_bai, get_cpu_count, progress_settings
 
 # Set up logging as the root logger
 # Submodules should all traverse back to this
@@ -99,7 +99,7 @@ def run_carmack():
 
 @click.group(context_settings=dict(help_option_names=["-h", "--help"]))
 @click.version_option(carmack.__version__)
-@click.option("-v", "--verbose", is_flag=True, default=False, help="Print verbose output to the console.")
+@click.option("-v", "--verbose", is_flag=True, default=False, help="Print verbose output without progress bars.")
 @click.option("--hide-progress", is_flag=True, default=False, help="Don't show progress bars.")
 @click.option("-l", "--log-file", help="Save a verbose log to a file.", metavar="<filename>")
 @click.pass_context
@@ -130,10 +130,7 @@ def carmack_cli(ctx, verbose, hide_progress, log_file):
         log_fh.setFormatter(logging.Formatter("[%(asctime)s] %(name)-20s [%(levelname)s]  %(message)s"))
         log.addHandler(log_fh)
 
-    ctx.obj = {
-        "verbose": verbose,
-        "hide_progress": hide_progress or verbose,  # Always hide progress bar with verbose logging
-    }
+    ctx.with_resource(progress_settings(hidden=hide_progress or verbose))
 
 
 @carmack_cli.command("extract-barcodes")

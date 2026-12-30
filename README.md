@@ -63,8 +63,8 @@ These options apply to every command and go before the command name:
 
 | Option | Effect |
 |---|---|
-| `-v`, `--verbose` | Print verbose output to the console. |
-| `--hide-progress` | Don't show progress bars. |
+| `-v`, `--verbose` | Print verbose output without progress bars. |
+| `--hide-progress` | Skip progress bars and their per-read updates. |
 | `-l`, `--log-file <filename>` | Save a verbose log to a file. |
 
 ```sh
