@@ -44,16 +44,14 @@ class TagDedup:
         corrected UMI is used as an extra deduplication dimension. When
         ``umi_dict`` is ``None`` the behaviour is unchanged.
         """
-        log.info(
-            f"Starting to tag reads in BAM file. Total reads to process: "
-            f"{untagged_bam.count()}"
-        )
+        total_reads = untagged_bam.count()
+        log.info(f"Starting to tag reads in BAM file. Total reads to process: {total_reads}")
         tag_count: int = 0
 
-        # [(chromosome, start, template_len, barcode[, corrected_umi]), ...]
-        dup_index: list[tuple] = []
-
-        total_reads = untagged_bam.count()
+        # The indexed BAM is coordinate sorted. Once we leave a start position
+        # no later read can share its duplicate key, even on the reverse strand.
+        position: tuple[int, int] | None = None
+        seen: set[tuple[int, str, str | None]] = set()
 
         with progress_bar(unit="reads") as pbar:
             task = pbar.add_task("Tagging reads", total=total_reads)
@@ -102,25 +100,20 @@ class TagDedup:
                     read.set_tag("UR", ur)
                     read.set_tag("UB", ub)
 
-                # Tag duplicates
-                chr = read.reference_name
-                start = read.reference_start
-                seq_len = read.template_length  # Don't want absolute value
+                current = (read.reference_id, read.reference_start)
+                if current != position:
+                    seen.clear()
+                    position = current
 
-                # Without a UMI map the dedup key is unchanged; with one the
-                # corrected UMI (UB) becomes an extra dedup dimension.
-                if umi_dict is None:
-                    dedup_key: tuple = (chr, start, seq_len, barcode)
-                else:
-                    dedup_key = (chr, start, seq_len, barcode, ub)
-
-                if dedup_key in dup_index:
-                    # Only a duplicate if the full dedup key matches
+                # Template length is signed. Missing corrected UMIs share the
+                # same key as each other, separate from any observed UMI.
+                key = (read.template_length, barcode, ub)
+                duplicate = key in seen
+                if duplicate:
                     log.debug(f"Duplicate read detected: {read_name}")
-                    read.set_tag("DU", True)
                 else:
-                    read.set_tag("DU", False)
-                    dup_index.append(dedup_key)
+                    seen.add(key)
+                read.set_tag("DU", duplicate)
 
                 # Write tagged read to tagged BAM file
                 tagged_bam.write(read)
@@ -138,9 +131,10 @@ class TagDedup:
         """
         Filter reads in tagged BAM file to remove duplicates.
         """
+        total_reads = tagged_bam.count()
         log.info(
             f"Starting to deduplicate reads in tagged BAM file. Total "
-            f"reads to process: {tagged_bam.count()}"
+            f"reads to process: {total_reads}"
         )
 
         unique_count: int = 0
@@ -166,7 +160,7 @@ class TagDedup:
             return dup_tag == 1
 
         with progress_bar(unit="reads") as pbar:
-            task = pbar.add_task("Deduplicating reads", total=tagged_bam.count())
+            task = pbar.add_task("Deduplicating reads", total=total_reads)
             for read in tagged_bam.fetch():
                 read_dup = get_dup_tag(read)
 
@@ -179,7 +173,7 @@ class TagDedup:
         # Two reads for one read-pair
         if multiqc_log is not None:
             multiqc_log.writerow(["unique_reads", "duplicate_reads"])
-            multiqc_log.writerow([unique_count, tagged_bam.count() - unique_count])
+            multiqc_log.writerow([unique_count, total_reads - unique_count])
 
     def tag_dedup_reads(self, dedup: bool, output_dir: str, prefix: Optional[str] = None) -> None:
         """
