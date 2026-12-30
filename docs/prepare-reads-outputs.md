@@ -25,6 +25,13 @@ and the MultiQC payloads are written only once every read has been processed, so
 that fails part-way leaves none of them behind. A completed run always writes them, even
 for empty input.
 
+A missing or empty UMI tag on a matched read stops preparation, even if the read has
+no insert. An unmatched read needs its UMI position to locate the insert. If no insert
+remains, the read is counted as dropped without checking the UMI value. Otherwise, a
+missing or empty UMI stops preparation before any of that read's three records is
+written. The barcode sequence and quality string must be ASCII and equal in length.
+Discard partial output from failed runs.
+
 ## Barcodes layout
 
 `<prefix>.none.barcodes.json` describes the records in `<prefix>.none.barcodes.fastq.gz`,

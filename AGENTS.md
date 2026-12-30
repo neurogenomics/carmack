@@ -38,7 +38,8 @@ Python paths when changing the stream. See the target assignment notes in the de
 
 For paired preparation, rebuild the native executable alongside the Python wrapper. Verify
 both input streams and all five output streams using inherited descriptors on macOS and Linux.
-Check a matched read missing its UMI with and without a sequenced insert. Check gzip
+Check missing and empty UMI fields with and without a sequenced insert. Verify that
+unmatched barcode sequence and quality lengths agree before emitting mates. Check gzip
 trailers after parser replay, including unused R2 tails. Follow the native paired
 preparation section of the development guide. Keep Python pool lifecycle tests on the general
 driver even when the native path is available. Check that early failures release both readers

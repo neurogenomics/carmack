@@ -146,9 +146,10 @@ priv fn dispatch_pair(layout: PrepareLayout, h: [u8], id: u64, seq: [u8], qual: 
     out.total += 1u64
     if cut >= seq.len() {
         // Matched reads must carry a UMI even if there is no insert to write.
-        // Use Python's existing diagnostic for an absent tag. An empty tag is present.
-        if matched && tag(h, id, layout.parts[last].name.view_of()).start == 0u64 {
-            fail std.Malformed { at: id }
+        if matched {
+            let umi = tag(h, id, layout.parts[last].name.view_of())
+            // Both absent and explicitly empty fields have zero width.
+            if umi.start == umi.end { fail std.Malformed { at: id } }
         }
         return
     }
@@ -161,7 +162,9 @@ priv fn dispatch_pair(layout: PrepareLayout, h: [u8], id: u64, seq: [u8], qual: 
     for i in 0..layout.parts.len() {
         let part = layout.parts[i]
         let value = tag(h, id, part.name.view_of())
-        if value.start == 0u64 { fail std.Malformed { at: id } }
+        if value.start == 0u64 || (i == last && value.start == value.end) {
+            fail std.Malformed { at: id }
+        }
         if matched && i == last { out.bases.push_str("|UR=") }
         out.bases.push_bytes(h[value.start..value.end])
         if !matched {
@@ -175,6 +178,7 @@ priv fn dispatch_pair(layout: PrepareLayout, h: [u8], id: u64, seq: [u8], qual: 
         fastq(mut out.target2, out.bases.view_of(), mate, mate_qual)
         out.matched += 1u64
     } else {
+        if out.bases.len() != out.qualities.len() { fail std.Malformed { at: id } }
         fastq(mut out.rna1, h[..id], seq[cut..], qual[cut..])
         fastq(mut out.rna2, h[..id], mate, mate_qual)
         fastq(mut out.barcodes, h[..id], out.bases.view_of(), out.qualities.view_of())

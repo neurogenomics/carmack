@@ -257,6 +257,10 @@ def prepare_reads(r1_annotated_fastq, r2_fastq, chemistry, output_dir, prefix, c
     leaves nothing to write, so the read is written to no arm and counted as
     insert_not_sequenced in the run's report instead. The scRNA arm's barcodes FASTQ comes
     with a <prefix>.none.barcodes.json describing its cell-barcode and UMI layout.
+
+    A missing or empty UMI fails preparation for every matched read and for each
+    unmatched read with an insert. For unmatched reads, the barcode sequence and
+    quality lengths must agree before either mate is written.
     """
 
     log.info("Preparing reads from annotated FASTQ file...")
