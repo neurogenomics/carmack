@@ -65,21 +65,12 @@ priv struct PairedRecord {
     r2_qual_e: u64
 }
 
-priv struct MatchedWrite {
-    target_idx: u64
-    r1_s: u64
-    r1_e: u64
-    r2_s: u64
-    r2_e: u64
-}
-
 priv struct PrepareChunkOut {
     none_r1: Vec<u8>
     none_r2: Vec<u8>
     none_bc: Vec<u8>
-    matched_r1: Vec<u8>
-    matched_r2: Vec<u8>
-    matched_writes: Vec<MatchedWrite>
+    bucket_r1: Vec<Vec<u8>>
+    bucket_r2: Vec<Vec<u8>>
     total: u64
     unmatched: u64
     insert_not_sequenced: u64
@@ -206,13 +197,16 @@ priv fn process_prepare_subchunk(
     let none_r1 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
     let none_r2 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
     let none_bc = std.bytes.Bytes.with_capacity(n * 120u64 + 64u64)
-    let matched_r1 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
-    let matched_r2 = std.bytes.Bytes.with_capacity(n * 220u64 + 64u64)
-    let matched_writes: Vec<MatchedWrite> = Vec.with_capacity(n)
+    let bucket_r1: Vec<Vec<u8>> = Vec.with_capacity(n_targets)
+    let bucket_r2: Vec<Vec<u8>> = Vec.with_capacity(n_targets)
     let target_counts: Vec<u64> = Vec.with_capacity(n_targets)
     for _ in 0..n_targets {
+        bucket_r1.push([])
+        bucket_r2.push([])
         target_counts.push(0u64)
     }
+
+    let rec_buf = std.bytes.Bytes.with_capacity(512u64)
 
     let bc_seq_buf = std.bytes.Bytes.with_capacity(128u64)
     let bc_qual_buf = std.bytes.Bytes.with_capacity(128u64)
@@ -390,31 +384,24 @@ priv fn process_prepare_subchunk(
             hdr_buf.push_str("|UR=")
             hdr_buf.push_bytes(umi_val)
 
-            let r1_s = matched_r1.len()
+            rec_buf.clear()
             carmack_blood.annotation.append_fastq_record(
-                mut matched_r1,
+                mut rec_buf,
                 hdr_buf.view_of(),
                 safe_slice(r1_seq, cut, r1_seq.len()),
                 safe_slice(r1_qual, cut, r1_qual.len()),
             )
-            let r1_e = matched_r1.len()
+            bucket_r1[t_idx].push_bytes(rec_buf.view_of())
 
-            let r2_s = matched_r2.len()
+            rec_buf.clear()
             carmack_blood.annotation.append_fastq_record(
-                mut matched_r2,
+                mut rec_buf,
                 hdr_buf.view_of(),
                 r2_seq,
                 r2_qual,
             )
-            let r2_e = matched_r2.len()
+            bucket_r2[t_idx].push_bytes(rec_buf.view_of())
 
-            matched_writes.push(MatchedWrite {
-                target_idx: t_idx,
-                r1_s: r1_s,
-                r1_e: r1_e,
-                r2_s: r2_s,
-                r2_e: r2_e,
-            })
             target_counts[t_idx] += 1u64
         }
     }
@@ -423,9 +410,8 @@ priv fn process_prepare_subchunk(
         none_r1: std.bytes.Bytes.into_vec(move none_r1),
         none_r2: std.bytes.Bytes.into_vec(move none_r2),
         none_bc: std.bytes.Bytes.into_vec(move none_bc),
-        matched_r1: std.bytes.Bytes.into_vec(move matched_r1),
-        matched_r2: std.bytes.Bytes.into_vec(move matched_r2),
-        matched_writes: matched_writes,
+        bucket_r1: bucket_r1,
+        bucket_r2: bucket_r2,
         total: total,
         unmatched: unmatched,
         insert_not_sequenced: insert_not_seq,
@@ -453,14 +439,12 @@ priv fn flush_chunk_out(
         std.sys.Fs.write_all(fd_none_r2, co.none_r2.view_of())?
         std.sys.Fs.write_all(fd_none_bc, co.none_bc.view_of())?
     }
-    let mr1 = co.matched_r1.view_of()
-    let mr2 = co.matched_r2.view_of()
-    for wi in 0..co.matched_writes.len() {
-        let w = co.matched_writes[wi]
-        let f_r1 = target_fds[w.target_idx * 2u64]
-        let f_r2 = target_fds[w.target_idx * 2u64 + 1u64]
-        std.sys.Fs.write_all(f_r1, mr1[w.r1_s..w.r1_e])?
-        std.sys.Fs.write_all(f_r2, mr2[w.r2_s..w.r2_e])?
+    for ti in 0..co.bucket_r1.len() {
+        let br1 = co.bucket_r1[ti].view_of()
+        if br1.len() > 0u64 {
+            std.sys.Fs.write_all(target_fds[ti * 2u64], br1)?
+            std.sys.Fs.write_all(target_fds[ti * 2u64 + 1u64], co.bucket_r2[ti].view_of())?
+        }
     }
     total += co.total
     unmatched += co.unmatched
