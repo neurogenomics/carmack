@@ -403,3 +403,68 @@ class TestPositionGroups:
             assert_that(list(csv.reader(log))[-1]).is_equal_to(
                 [str(len(kept)), str(len(duplicates))]
             )
+
+    def test_single_pass_matches_two_pass_dedup_including_skipped_barcodes(
+        self, tmp_path: Path
+    ) -> None:
+        """Single-pass tag+dedup must match two-pass _tag/_dedup byte-for-byte."""
+        bam_path = str(tmp_path / "input.bam")
+        header = pysam.AlignmentHeader.from_references(["chr1"], [10000])
+        records = [
+            ("r1", 100, 50, "BC1", "UMI1"),
+            ("r2", 100, 50, "BC1", "UMI1"),  # duplicate
+            ("r3_missing_bc", 100, 50, None, None),  # skipped from CSV
+            ("r4", 100, -50, "BC1", "UMI1"),  # reverse tlen -> distinct
+            ("r5", 200, 50, "BC2", None),  # missing UMI
+            ("r6", 200, 50, "BC2", None),  # duplicate missing UMI
+        ]
+        barcodes = tmp_path / "barcodes.csv"
+        mapping = tmp_path / "umi_map.tsv"
+        with (
+            pysam.AlignmentFile(bam_path, "wb", header=header) as out,
+            barcodes.open("w") as bc_f,
+            mapping.open("w") as umi_f,
+        ):
+            for name, start, tlen, bc, umi in records:
+                read = pysam.AlignedSegment(header)
+                read.query_name = name
+                read.reference_id = 0
+                read.reference_start = start
+                read.template_length = tlen
+                read.flag = 65
+                read.query_sequence = "ACGT"
+                read.cigarstring = "4M"
+                out.write(read)
+                if bc is not None:
+                    bc_f.write(f"{name},{bc}\n")
+                if umi is not None:
+                    umi_f.write(f"{name}\t{bc}\t{umi}\t{umi}\n")
+        pysam.index(bam_path)
+
+        one_pass_dir = tmp_path / "one_pass"
+        one_pass_dir.mkdir()
+        engine = TagDedup(bam_path, bam_path + ".bai", str(barcodes), str(mapping))
+        engine.tag_dedup_reads(True, str(one_pass_dir), "sample")
+
+        # Compare against running tag-only followed by standalone _dedup()
+        two_pass_dir = tmp_path / "two_pass"
+        two_pass_dir.mkdir()
+        engine.tag_dedup_reads(False, str(two_pass_dir), "sample")
+        two_pass_dedup = str(two_pass_dir / "sample.dedup.tagged.bam")
+        two_pass_mqc = two_pass_dir / "sample.dedup.stats_mqc.log"
+        with (
+            pysam.AlignmentFile(str(two_pass_dir / "sample.tagged.bam"), "rb") as tagged_in,
+            pysam.AlignmentFile(two_pass_dedup, "wb", header=tagged_in.header) as dedup_out,
+            two_pass_mqc.open("w", newline="") as mqc_out,
+        ):
+            engine._dedup(tagged_in, dedup_out, csv.writer(mqc_out))
+
+        assert_that((one_pass_dir / "sample.tagged.bam").read_bytes()).is_equal_to(
+            (two_pass_dir / "sample.tagged.bam").read_bytes()
+        )
+        assert_that((one_pass_dir / "sample.dedup.tagged.bam").read_bytes()).is_equal_to(
+            (two_pass_dir / "sample.dedup.tagged.bam").read_bytes()
+        )
+        assert_that((one_pass_dir / "sample.dedup.stats_mqc.log").read_text()).is_equal_to(
+            two_pass_mqc.read_text()
+        )

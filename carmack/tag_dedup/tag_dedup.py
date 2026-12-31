@@ -10,6 +10,33 @@ from carmack.utils import get_prefix, progress_bar
 
 log = logging.getLogger(__name__)
 
+# Batch Rich progress updates so per-read BAM streaming does not contend on
+# Rich's lock and timing deque on every alignment record.
+_PROGRESS_BATCH_SIZE = 4096
+
+
+def _debug_handler_active(logger: logging.Logger) -> bool:
+    """Return True only if ``logger`` (or an ancestor) has a handler accepting DEBUG."""
+    if not logger.isEnabledFor(logging.DEBUG):
+        return False
+    current: logging.Logger | None = logger
+    while current is not None:
+        for handler in current.handlers:
+            if handler.level <= logging.DEBUG:
+                return True
+        if not current.propagate:
+            break
+        current = current.parent
+    return False
+
+
+def _index_total_reads(bam: pysam.AlignmentFile) -> int | None:
+    """Read total record count from the BAM index without a full linear scan."""
+    try:
+        return bam.mapped + bam.unmapped
+    except ValueError:
+        return None
+
 
 class TagDedup:
     """
@@ -34,6 +61,8 @@ class TagDedup:
         tagged_bam: pysam.AlignmentFile,
         bc_dict: dict,
         umi_dict: dict[str, tuple[str, str]] | None = None,
+        dedup_bam: pysam.AlignmentFile | None = None,
+        multiqc_log: Optional[csv.writer] = None,
     ) -> None:
         """
         Tag reads in untagged BAM file with barcode, duplicates and write to
@@ -43,18 +72,30 @@ class TagDedup:
         tagged with their raw (``UR``) and corrected (``UB``) UMI and the
         corrected UMI is used as an extra deduplication dimension. When
         ``umi_dict`` is ``None`` the behaviour is unchanged.
+
+        When ``dedup_bam`` is also provided, non-duplicate reads are streamed
+        directly into ``dedup_bam`` in the same pass, avoiding a full second
+        read and decompression of the tagged BAM.
         """
-        total_reads = untagged_bam.count()
+        total_reads = _index_total_reads(untagged_bam)
         log.info(f"Starting to tag reads in BAM file. Total reads to process: {total_reads}")
         tag_count: int = 0
+        unique_count: int = 0
+        debug_active = _debug_handler_active(log)
 
         # The indexed BAM is coordinate sorted. Once we leave a start position
         # no later read can share its duplicate key, even on the reverse strand.
-        position: tuple[int, int] | None = None
+        pos_ref: int = -2
+        pos_start: int = -2
         seen: set[tuple[int, str, str | None]] = set()
+        bc_get = bc_dict.get
+        umi_get = umi_dict.get if umi_dict is not None else None
+        write_tagged = tagged_bam.write
+        write_dedup = dedup_bam.write if dedup_bam is not None else None
 
         with progress_bar(unit="reads") as pbar:
             task = pbar.add_task("Tagging reads", total=total_reads)
+            pending = 0
             for read in untagged_bam.fetch():
                 read_name = read.query_name
 
@@ -70,15 +111,15 @@ class TagDedup:
                     log.warning(f"Read {read_name} is not paired.")
 
                 # Check if read has a barcode
-                if read_name not in bc_dict:
+                barcode = bc_get(read_name)
+                if barcode is None:
                     log.warning(
-                        f"Read {read_name} does not have a barcode in barcodes CSV",
-                        " and will be skipped.",
+                        f"Read {read_name} does not have a barcode in barcodes CSV"
+                        " and will be skipped."
                     )
                     continue
 
                 # Get barcode and tag read
-                barcode = bc_dict[read_name]
                 read.set_tag("CB", barcode)
                 # CR (raw cell barcode) currently mirrors CB: tag_dedup only
                 # receives the corrected/matched barcode from bc_dict, so no
@@ -86,41 +127,61 @@ class TagDedup:
                 # value until a raw barcode is carried through the read->barcode
                 # map (a future enhancement).
                 read.set_tag("CR", barcode)
-                log.debug(
-                    f"Tagged read {read_name} (paired: {read.is_paired})"
-                    f" with barcode {barcode}"
-                )
+                if debug_active:
+                    log.debug(
+                        f"Tagged read {read_name} (paired: {read.is_paired})"
+                        f" with barcode {barcode}"
+                    )
 
                 # Tag corrected UMI (UR/UB) when a UMI map is provided. Reads
                 # absent from the map fall back to a None corrected UMI, so they
                 # deduplicate exactly as in non-UMI mode.
                 ub: str | None = None
-                if umi_dict is not None and read_name in umi_dict:
-                    ur, ub = umi_dict[read_name]
-                    read.set_tag("UR", ur)
-                    read.set_tag("UB", ub)
+                if umi_get is not None:
+                    umi_pair = umi_get(read_name)
+                    if umi_pair is not None:
+                        ur, ub = umi_pair
+                        read.set_tag("UR", ur)
+                        read.set_tag("UB", ub)
 
-                current = (read.reference_id, read.reference_start)
-                if current != position:
+                ref_id = read.reference_id
+                ref_start = read.reference_start
+                if ref_id != pos_ref or ref_start != pos_start:
                     seen.clear()
-                    position = current
+                    pos_ref = ref_id
+                    pos_start = ref_start
 
                 # Template length is signed. Missing corrected UMIs share the
                 # same key as each other, separate from any observed UMI.
                 key = (read.template_length, barcode, ub)
                 duplicate = key in seen
                 if duplicate:
-                    log.debug(f"Duplicate read detected: {read_name}")
+                    if debug_active:
+                        log.debug(f"Duplicate read detected: {read_name}")
                 else:
                     seen.add(key)
                 read.set_tag("DU", duplicate)
 
                 # Write tagged read to tagged BAM file
-                tagged_bam.write(read)
+                write_tagged(read)
                 tag_count += 1
-                pbar.advance(task)
+                if write_dedup is not None and not duplicate:
+                    write_dedup(read)
+                    unique_count += 1
 
-            log.info(f"Finished tagging reads. Total reads tagged:" f"{tag_count}")
+                pending += 1
+                if pending >= _PROGRESS_BATCH_SIZE:
+                    pbar.update(task, advance=pending)
+                    pending = 0
+
+            if pending:
+                pbar.update(task, advance=pending)
+
+            log.info(f"Finished tagging reads. Total reads tagged:{tag_count}")
+
+        if multiqc_log is not None:
+            multiqc_log.writerow(["unique_reads", "duplicate_reads"])
+            multiqc_log.writerow([unique_count, tag_count - unique_count])
 
     def _dedup(
         self,
@@ -131,49 +192,52 @@ class TagDedup:
         """
         Filter reads in tagged BAM file to remove duplicates.
         """
-        total_reads = tagged_bam.count()
+        total_reads = _index_total_reads(tagged_bam)
         log.info(
             f"Starting to deduplicate reads in tagged BAM file. Total "
             f"reads to process: {total_reads}"
         )
 
+        processed_count: int = 0
         unique_count: int = 0
-
-        def get_dup_tag(read: pysam.AlignedSegment) -> bool:
-            """
-            Check and get duplicate tag from read.
-            """
-            if not read.has_tag("DU"):
-                log.error("Read does not have a DU tag. Exiting.")
-                raise ValueError("Read does not have a DU tag.")
-
-            dup_tag = read.get_tag("DU")
-            if not isinstance(dup_tag, int):
-                log.error("Read has an invalid DU tag (non-int). Exiting.")
-                raise ValueError("Read has an invalid DU tag (non-int).")
-
-            if dup_tag not in [0, 1]:
-                log.error("Read has an invalid DU tag (not 0 or 1). Exiting.")
-                raise ValueError("Read has an invalid DU tag (not 0 or 1).")
-
-            # Return True if duplicate, False if not
-            return dup_tag == 1
+        write_dedup = dedup_bam.write
 
         with progress_bar(unit="reads") as pbar:
             task = pbar.add_task("Deduplicating reads", total=total_reads)
+            pending = 0
             for read in tagged_bam.fetch():
-                read_dup = get_dup_tag(read)
+                try:
+                    dup_tag = read.get_tag("DU")
+                except KeyError:
+                    log.error("Read does not have a DU tag. Exiting.")
+                    raise ValueError("Read does not have a DU tag.") from None
 
-                if not read_dup:
-                    dedup_bam.write(read)
+                if not isinstance(dup_tag, int):
+                    log.error("Read has an invalid DU tag (non-int). Exiting.")
+                    raise ValueError("Read has an invalid DU tag (non-int).")
+
+                if dup_tag not in (0, 1):
+                    log.error("Read has an invalid DU tag (not 0 or 1). Exiting.")
+                    raise ValueError("Read has an invalid DU tag (not 0 or 1).")
+
+                processed_count += 1
+                if dup_tag == 0:
+                    write_dedup(read)
                     unique_count += 1
-                pbar.advance(task)
+
+                pending += 1
+                if pending >= _PROGRESS_BATCH_SIZE:
+                    pbar.update(task, advance=pending)
+                    pending = 0
+
+            if pending:
+                pbar.update(task, advance=pending)
 
         # MultiQC log
         # Two reads for one read-pair
         if multiqc_log is not None:
             multiqc_log.writerow(["unique_reads", "duplicate_reads"])
-            multiqc_log.writerow([unique_count, total_reads - unique_count])
+            multiqc_log.writerow([unique_count, processed_count - unique_count])
 
     def tag_dedup_reads(self, dedup: bool, output_dir: str, prefix: Optional[str] = None) -> None:
         """
@@ -205,7 +269,7 @@ class TagDedup:
                 umi_dict = {row[0]: (row[2], row[3]) for row in umi_reader}
             log.debug(f"Loaded {len(umi_dict)} UMI map entries.")
 
-        # Tag and write to tagged BAM file
+        # Tag (and optionally deduplicate in the same pass) to avoid a second full BAM scan
         with ExitStack() as stack:
             input_bam = stack.enter_context(
                 pysam.AlignmentFile(self.bam, "rb", index_filename=self.bai)
@@ -213,9 +277,23 @@ class TagDedup:
             bam_tagged = stack.enter_context(
                 pysam.AlignmentFile(BAM_TAGGED_PATH, "wb", header=input_bam.header)
             )
+            bam_dedup: pysam.AlignmentFile | None = None
+            multiqc_csv_writer: Optional[csv.writer] = None
+            if dedup:
+                bam_dedup = stack.enter_context(
+                    pysam.AlignmentFile(BAM_DEDUP_PATH, "wb", header=input_bam.header)
+                )
+                multiqc_csv = stack.enter_context(open(MULTIQC_CSV_PATH, mode="w", newline=""))
+                multiqc_csv_writer = csv.writer(multiqc_csv)
 
-            # Tag
-            self._tag(input_bam, bam_tagged, bc_dict, umi_dict)
+            self._tag(
+                input_bam,
+                bam_tagged,
+                bc_dict,
+                umi_dict,
+                dedup_bam=bam_dedup,
+                multiqc_log=multiqc_csv_writer,
+            )
 
         pysam.index(BAM_TAGGED_PATH)
         log.info(
@@ -224,18 +302,6 @@ class TagDedup:
 
         if not dedup:
             return
-
-        # Deduplicate and write to deduplicated BAM file
-        with ExitStack() as stack:
-            bam_tagged = stack.enter_context(pysam.AlignmentFile(BAM_TAGGED_PATH, "rb"))
-            bam_dedup = stack.enter_context(
-                pysam.AlignmentFile(BAM_DEDUP_PATH, "wb", header=bam_tagged.header)
-            )
-            multiqc_csv = stack.enter_context(open(MULTIQC_CSV_PATH, mode="w", newline=""))
-            multiqc_csv_writer = csv.writer(multiqc_csv)
-
-            # Deduplicate
-            self._dedup(bam_tagged, bam_dedup, multiqc_csv_writer)
 
         pysam.index(BAM_DEDUP_PATH)
         log.info(
