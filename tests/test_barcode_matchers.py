@@ -28,7 +28,11 @@ from carmack.barcode.matchers.alignment_matcher import (
 )
 from carmack.barcode.matchers.fixed_position_matcher import FixedPositionMatcher
 from carmack.barcode.matchers.kmer_matcher import KmerMatcher
-from carmack.barcode.matchers.matcher_base import MatcherBase, UnresolvedComponentStartError
+from carmack.barcode.matchers.matcher_base import (
+    MatcherBase,
+    UnresolvedComponentStartError,
+    best_window,
+)
 from carmack.chemistry.chemistry_base import ChemistryBase, WhitelistSource
 from carmack.chemistry.chemistry_carmack_custom_seq_1_0 import ME, PRIMER_A, PRIMER_C
 from carmack.chemistry.chemistry_factory import ChemistryFactory
@@ -4532,3 +4536,97 @@ class TestMatcherAccelerationEquivalence:
         )
         assert_that(res_unmapped.success).is_false()
         assert_that(res_unmapped.full_barcode).is_none()
+
+
+class TestBestWindow:
+    """Tests for best_window span selection, wildcard handling, and differential parity."""
+
+    @staticmethod
+    def _reference_best_window(
+        read: str, entry: str, expected_start: int, max_errors: int, lower_bound: int = 0
+    ) -> tuple[bool, int, int, int]:
+        entry_len = len(entry)
+        min_start = max(0, lower_bound, expected_start - max_errors)
+        max_start = min(len(read) - 1, expected_start + max_errors)
+        min_len = max(1, entry_len - max_errors)
+        max_len = min(len(read), entry_len + max_errors)
+        best_dist = max_errors + 1
+        best_rank: tuple[int, int, int] | None = None
+        best_span = (-1, -1)
+        for start in range(min_start, max_start + 1):
+            max_len_at_start = min(max_len, len(read) - start)
+            if max_len_at_start < min_len:
+                continue
+            for win_len in range(min_len, max_len_at_start + 1):
+                dist = edit_distance(read[start : start + win_len], entry, "N", True)
+                best_dist = min(best_dist, dist)
+                if dist > max_errors:
+                    continue
+                if dist == 0:
+                    return (True, start, start + win_len, 0)
+                rank = (dist, abs(win_len - entry_len), abs(start - expected_start))
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_span = (start, start + win_len)
+        if best_rank is not None:
+            return (True, best_span[0], best_span[1], best_rank[0])
+        return (False, -1, -1, best_dist)
+
+    @pytest.mark.parametrize(
+        "read,entry,expected_start,max_errors,lower_bound",
+        [
+            ("AAAAACGTACGTAAAA", "ACGTACGT", 4, 2, 0),
+            ("AAAAACNTACGTAAAA", "ACGTACGT", 4, 1, 0),
+            ("AAAAACGTACGTAAAA", "ACGTNCGT", 4, 1, 0),
+            ("TTTTACGTACGTTTTT", "ACGTACGA", 4, 2, 0),
+            ("TTTTACGTACGTTTTT", "ACGTACGA", 4, 2, 5),
+            ("ACG", "ACGTACGT", 0, 2, 0),
+            ("", "ACGT", 0, 2, 0),
+            ("ACGTACGT", "", 2, 2, 0),
+            ("ACGTACGT", "TTTTTTTT", 0, 2, 0),
+            ("GGGGGGGG", "AAAA", 2, 4, 0),
+        ],
+    )
+    def test_edge_and_wildcard_cases_match_reference(
+        self,
+        read: str,
+        entry: str,
+        expected_start: int,
+        max_errors: int,
+        lower_bound: int,
+    ) -> None:
+        expected = self._reference_best_window(
+            read, entry, expected_start, max_errors, lower_bound
+        )
+        actual = best_window(read, entry, expected_start, max_errors, lower_bound)
+        assert_that(actual).is_equal_to(expected)
+
+    def test_randomized_differential_parity_with_wildcards_and_ties(self) -> None:
+        rng = random.Random(2026)
+        alphabet = "ACGTACGTACGTN"
+        for _ in range(1500):
+            entry_len = rng.choice([1, 4, 8, 10, 14])
+            read_len = rng.choice([1, 4, 10, 20, 35])
+            entry = "".join(rng.choice(alphabet) for _ in range(entry_len))
+            read = "".join(rng.choice(alphabet) for _ in range(read_len))
+            if read_len > entry_len and rng.random() < 0.5:
+                pos = rng.randint(0, read_len - entry_len)
+                chars = list(entry)
+                for _ in range(rng.randint(0, 3)):
+                    if chars and rng.random() < 0.6:
+                        chars[rng.randrange(len(chars))] = rng.choice(alphabet)
+                    elif chars and rng.random() < 0.5:
+                        chars.pop(rng.randrange(len(chars)))
+                    else:
+                        chars.insert(rng.randrange(len(chars) + 1), rng.choice(alphabet))
+                read = read[:pos] + "".join(chars) + read[pos + entry_len :]
+                expected_start = pos + rng.randint(-3, 3)
+            else:
+                expected_start = rng.randint(-2, read_len)
+            max_errors = rng.randint(0, 3)
+            lower_bound = rng.choice([0, 0, rng.randint(0, read_len)])
+            assert_that(
+                best_window(read, entry, expected_start, max_errors, lower_bound)
+            ).is_equal_to(
+                self._reference_best_window(read, entry, expected_start, max_errors, lower_bound)
+            )
