@@ -1,10 +1,26 @@
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from typing import ClassVar, Literal
 
 from carmack.barcode.barcode_utils import edit_distance
 from carmack.barcode.extraction_dataclasses import BarcodeMatchAttempt
 from carmack.chemistry.chemistry_base import ChemistryBase
 from carmack.chemistry.read_component import ReadComponent, ReadComponentType
+
+
+@lru_cache(maxsize=4096)
+def _entry_myers_profile(entry: str) -> tuple[dict[str, int], int, int, int]:
+    """Precompute character bitmasks and bounds for Myers DP over a whitelist entry."""
+    length = len(entry)
+    masks: dict[str, int] = {}
+    for idx, symbol in enumerate(entry):
+        masks[symbol] = masks.get(symbol, 0) | (1 << idx)
+    wildcard = masks.get("N", 0)
+    if wildcard:
+        masks = {symbol: bits | wildcard for symbol, bits in masks.items()}
+    all_bits = (1 << length) - 1
+    high_bit = 1 << (length - 1) if length else 0
+    return masks, wildcard, all_bits, high_bit
 
 
 def best_window(
@@ -47,48 +63,143 @@ def best_window(
         then the closest distance reached, for logging.
     """
     entry_len = len(entry)
+    read_len = len(read)
 
     # Search within a small band around the expected start
     min_start = max(0, lower_bound, expected_start - max_errors)
-    max_start = min(len(read) - 1, expected_start + max_errors)
+    max_start = min(read_len - 1, expected_start + max_errors)
 
     # Only consider window sizes where |win_len - entry_len| <= max_errors
     # This is the key pruning: window length alone must allow <= max_errors
     min_len = max(1, entry_len - max_errors)
-    max_len = min(len(read), entry_len + max_errors)
+    max_len = min(read_len, entry_len + max_errors)
 
-    best_dist = max_errors + 1
+    if min_start > max_start or read_len - min_start < min_len:
+        return (False, -1, -1, max_errors + 1)
+
+    if entry_len == 0:
+        best_dist = max_errors + 1
+        best_rank_empty: tuple[int, int, int] | None = None
+        best_span_empty = (-1, -1)
+        for start in range(min_start, max_start + 1):
+            max_len_at_start = min(max_len, read_len - start)
+            if max_len_at_start < min_len:
+                continue
+            for win_len in range(min_len, max_len_at_start + 1):
+                dist = edit_distance(read[start : start + win_len], entry, "N", True)
+                best_dist = min(best_dist, dist)
+                if dist > max_errors:
+                    continue
+                if dist == 0:
+                    return (True, start, start + win_len, 0)
+                rank = (dist, abs(win_len - entry_len), abs(start - expected_start))
+                if best_rank_empty is None or rank < best_rank_empty:
+                    best_rank_empty = rank
+                    best_span_empty = (start, start + win_len)
+        if best_rank_empty is not None:
+            return (True, best_span_empty[0], best_span_empty[1], best_rank_empty[0])
+        return (False, -1, -1, best_dist)
+
+    masks, wildcard, all_bits, high_bit = _entry_myers_profile(entry)
+    masks_get = masks.get
+
+    # Every feasible window is a substring of read[min_start : min(read_len, max_start + max_len)].
+    # A single wildcard-aware semi-global Myers sweep rejects bands containing no substring
+    # within max_errors without enumerating individual starts; when no window is within budget,
+    # the closest reported distance is clamped at max_errors + 1.
+    if entry_len > max_errors:
+        band = read[min_start : min(read_len, max_start + max_len)]
+        pv = all_bits
+        mv = 0
+        score = entry_len
+        found = False
+        if "N" in band:
+            for ch in band:
+                eq = all_bits if ch == "N" else masks_get(ch, wildcard)
+                xv = eq | mv
+                xh = (((eq & pv) + pv) ^ pv) | eq
+                ph = mv | (~(xh | pv) & all_bits)
+                mh = pv & xh
+                if ph & high_bit:
+                    score += 1
+                elif mh & high_bit:
+                    score -= 1
+                    if score <= max_errors:
+                        found = True
+                        break
+                ph = (ph << 1) & all_bits
+                mh = (mh << 1) & all_bits
+                pv = mh | (~(xv | ph) & all_bits)
+                mv = ph & xv
+        else:
+            for ch in band:
+                eq = masks_get(ch, wildcard)
+                xv = eq | mv
+                xh = (((eq & pv) + pv) ^ pv) | eq
+                ph = mv | (~(xh | pv) & all_bits)
+                mh = pv & xh
+                if ph & high_bit:
+                    score += 1
+                elif mh & high_bit:
+                    score -= 1
+                    if score <= max_errors:
+                        found = True
+                        break
+                ph = (ph << 1) & all_bits
+                mh = (mh << 1) & all_bits
+                pv = mh | (~(xv | ph) & all_bits)
+                mv = ph & xv
+        if not found:
+            return (False, -1, -1, max_errors + 1)
+
     # Rank of the best window so far, lowest wins. None until a window inside the budget is seen.
     best_rank: tuple[int, int, int] | None = None
     best_span = (-1, -1)
 
+    # One global Myers sweep per start yields exact distances for every window length in
+    # ascending order, matching independent per-window DP calls with identical tie-breaking.
     for start in range(min_start, max_start + 1):
-        max_len_at_start = min(max_len, len(read) - start)
+        max_len_at_start = min(max_len, read_len - start)
         if max_len_at_start < min_len:
             continue
 
-        # Only iterate window lengths within feasible range
-        for win_len in range(min_len, max_len_at_start + 1):
-            dist = edit_distance(read[start : start + win_len], entry, "N", True)
-            best_dist = min(best_dist, dist)
+        pv = all_bits
+        mv = 0
+        dist = entry_len
+        segment = read[start : start + max_len_at_start]
+        seg_has_n = "N" in segment
+        start_dev = abs(start - expected_start)
 
-            if dist > max_errors:
-                continue
+        for idx, ch in enumerate(segment):
+            eq = all_bits if (seg_has_n and ch == "N") else masks_get(ch, wildcard)
+            xv = eq | mv
+            xh = (((eq & pv) + pv) ^ pv) | eq
+            ph = mv | ~(xh | pv)
+            mh = pv & xh
+            if ph & high_bit:
+                dist += 1
+            elif mh & high_bit:
+                dist -= 1
+            ph = (ph << 1) | 1
+            pv = ((mh << 1) | ~(xv | ph)) & all_bits
+            mv = ph & xv
 
-            # Early exit: a zero-distance window cannot be improved on. Its length already
-            # equals the entry's, since any length difference costs at least one edit.
-            if dist == 0:
-                return (True, start, start + win_len, 0)
+            win_len = idx + 1
+            if win_len >= min_len and dist <= max_errors:
+                # Early exit: a zero-distance window cannot be improved on. Its length already
+                # equals the entry's, since any length difference costs at least one edit.
+                if dist == 0:
+                    return (True, start, start + win_len, 0)
 
-            rank = (dist, abs(win_len - entry_len), abs(start - expected_start))
-            if best_rank is None or rank < best_rank:
-                best_rank = rank
-                best_span = (start, start + win_len)
+                rank = (dist, abs(win_len - entry_len), start_dev)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_span = (start, start + win_len)
 
     if best_rank is not None:
         return (True, best_span[0], best_span[1], best_rank[0])
 
-    return (False, -1, -1, best_dist)
+    return (False, -1, -1, max_errors + 1)
 
 
 class UnresolvedComponentStartError(ValueError):
