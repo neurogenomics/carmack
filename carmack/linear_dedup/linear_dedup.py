@@ -42,6 +42,17 @@ log = logging.getLogger(__name__)
 # the trailing block of a coordinate-sorted BAM that a plain fetch(contig) never reaches.
 NO_COORDINATE_REGION = "*"
 
+# Batch Rich progress updates so per-read BAM streaming does not contend on
+# Rich's lock and timing deque on every alignment record.
+_PROGRESS_BATCH_SIZE = 4096
+
+# Standard SAM flag bits checked via a single read.flag lookup in tight BAM loops.
+_FLAG_PAIRED = 0x1
+_FLAG_UNMAPPED_EITHER = 0x4 | 0x8
+_FLAG_REVERSE = 0x10
+_FLAG_READ1 = 0x40
+_FLAG_NON_PRIMARY = 0x100 | 0x800
+
 
 class LinearDedup:
     """Position- and score-based deduplication engine for aligned BAM reads."""
@@ -94,12 +105,13 @@ class LinearDedup:
             aligner-supplied and its absence is unexpected, but never fatal:
             such a read still wins a group it is alone in.
         """
-        if not read.has_tag("AS"):
+        try:
+            return float(read.get_tag("AS"))
+        except KeyError:
             log.warning(
                 f"Read {read.query_name} has no AS tag; treated as lowest priority for scoring."
             )
             return float("-inf")
-        return float(read.get_tag("AS"))
 
     def find_best_reads(self, input_bam: pysam.AlignmentFile) -> tuple[set[str], LinearDedupStats]:
         """Scan every R1 record once and resolve the single winner per duplicate group.
@@ -131,54 +143,72 @@ class LinearDedup:
         eligible_pairs_by_chromosome: dict[str, int] = {}
         pairs_kept_by_chromosome: dict[str, int] = {}
         winners: set[str] = set()
+        barcode_tag = self.barcode_tag
+        neg_inf = float("-inf")
 
         # AlignmentFile.mapped/.unmapped are read straight from the BAM index, so this
         # avoids the full extra linear scan input_bam.count(until_eof=True) would cost.
         total_reads = input_bam.mapped + input_bam.unmapped
         with progress_bar(unit="reads") as pbar:
             task = pbar.add_task("Deduplicating reads", total=total_reads)
+            pending = 0
 
             for contig in (*input_bam.references, NO_COORDINATE_REGION):
                 contig_label = "no-coordinate reads" if contig == NO_COORDINATE_REGION else contig
-                best_by_key: dict[tuple[str, str, bool, int], tuple[str, float]] = {}
+                # Key omits chrom because best_by_key is strictly scoped to one contig.
+                best_by_key: dict[tuple[str, bool, int], tuple[str, float]] = {}
                 contig_eligible = 0
 
                 for read in input_bam.fetch(contig=contig):
-                    pbar.advance(task)
+                    pending += 1
+                    if pending >= _PROGRESS_BATCH_SIZE:
+                        pbar.update(task, advance=pending)
+                        pending = 0
 
-                    if not read.is_read1:
+                    flag = read.flag
+                    if not (flag & _FLAG_READ1):
                         continue
                     total_pairs += 1
 
-                    if read.is_secondary or read.is_supplementary:
+                    if flag & _FLAG_NON_PRIMARY:
                         skipped_non_primary += 1
                         continue
-                    if not read.is_paired:
+                    if not (flag & _FLAG_PAIRED):
                         skipped_unpaired += 1
                         continue
-                    if read.is_unmapped or read.mate_is_unmapped:
+                    if flag & _FLAG_UNMAPPED_EITHER:
                         skipped_unmapped += 1
                         continue
-                    if not read.has_tag(self.barcode_tag):
-                        raise ValueError(f"Read does not have a barcode tag ({self.barcode_tag}).")
+                    try:
+                        barcode = read.get_tag(barcode_tag)
+                    except KeyError:
+                        raise ValueError(
+                            f"Read does not have a barcode tag ({barcode_tag})."
+                        ) from None
 
                     eligible_pairs += 1
                     contig_eligible += 1
-                    chrom = read.reference_name
-                    eligible_pairs_by_chromosome[chrom] = (
-                        eligible_pairs_by_chromosome.get(chrom, 0) + 1
-                    )
 
-                    score = self.read_score(read)
-                    if score == float("-inf"):
+                    try:
+                        score = float(read.get_tag("AS"))
+                    except KeyError:
+                        log.warning(
+                            f"Read {read.query_name} has no AS tag; treated as lowest priority "
+                            "for scoring."
+                        )
                         reads_missing_as += 1
+                        score = neg_inf
 
-                    key = self.fragment_key(read)
+                    is_reverse = bool(flag & _FLAG_REVERSE)
+                    pos = read.reference_end if is_reverse else read.reference_start
+                    key = (barcode, is_reverse, pos)
                     current = best_by_key.get(key)
                     if current is None or score > current[1]:
                         best_by_key[key] = (read.query_name, score)
 
                 if contig_eligible or best_by_key:
+                    if contig_eligible:
+                        eligible_pairs_by_chromosome[contig] = contig_eligible
                     log.info(
                         f"linear-dedup pass 1: {contig_label} done "
                         f"({contig_eligible} eligible pairs, {len(best_by_key)} duplicate-group "
@@ -189,6 +219,9 @@ class LinearDedup:
                     winners.update(qname for qname, _ in best_by_key.values())
                 # best_by_key goes out of scope on the next iteration -- this is the whole
                 # point of scanning contig by contig rather than the whole genome at once.
+
+            if pending:
+                pbar.update(task, advance=pending)
 
         stats = LinearDedupStats(
             total_pairs=total_pairs,
@@ -227,14 +260,21 @@ class LinearDedup:
             The number of records written.
         """
         written = 0
-        last_sort_key: tuple[int, int] | None = None
+        last_ref_id = -2
+        last_ref_start = -2
+        has_last = False
         total_reads = input_bam.mapped + input_bam.unmapped
+        write_read = output_bam.write
         with progress_bar(unit="reads") as pbar:
             task = pbar.add_task("Writing deduplicated reads", total=total_reads)
+            pending = 0
             for read in input_bam.fetch(until_eof=True):
-                pbar.advance(task)
+                pending += 1
+                if pending >= _PROGRESS_BATCH_SIZE:
+                    pbar.update(task, advance=pending)
+                    pending = 0
 
-                if read.is_secondary or read.is_supplementary:
+                if read.flag & _FLAG_NON_PRIMARY:
                     continue
                 if read.query_name not in winners:
                     continue
@@ -243,17 +283,27 @@ class LinearDedup:
                 # filtering an already coordinate-sorted stream can never unsort it. Every
                 # winner is, by construction, a mapped pair, so this checks every written
                 # record without needing to special-case unmapped/no-coordinate reads.
-                sort_key = (read.reference_id, read.reference_start)
-                if last_sort_key is not None and sort_key < last_sort_key:
+                ref_id = read.reference_id
+                ref_start = read.reference_start
+                if has_last and (
+                    ref_id < last_ref_id
+                    or (ref_id == last_ref_id and ref_start < last_ref_start)
+                ):
                     log.warning(
                         f"Deduplicated output is out of coordinate order at "
-                        f"{read.query_name} ({sort_key} < {last_sort_key}); the "
+                        f"{read.query_name} ({(ref_id, ref_start)} < "
+                        f"{(last_ref_id, last_ref_start)}); the "
                         "no-resort assumption in linear_dedup_reads has been violated."
                     )
-                last_sort_key = sort_key
+                last_ref_id = ref_id
+                last_ref_start = ref_start
+                has_last = True
 
-                output_bam.write(read)
+                write_read(read)
                 written += 1
+
+            if pending:
+                pbar.update(task, advance=pending)
 
         log.info(f"linear-dedup pass 2: wrote {written} records for {len(winners)} winning pairs.")
         return written
