@@ -164,6 +164,129 @@ def has_bounded_substring_match_precomputed(
     return score <= max_errors
 
 
+def edit_distance_at_most_one_exact(a: str, b: str) -> int:
+    """Return exact Levenshtein distance clamped at 2 for wildcard-free strings.
+
+    Uses a half-split equivalence: any two strings within one edit (substitution,
+    insertion, or deletion) must share either their left half or their right half
+    verbatim, letting C-level slice comparisons reject almost all non-matches in
+    constant time without a character-by-character DP loop.
+    """
+    if a == b:
+        return 0
+    la = len(a)
+    lb = len(b)
+    if la == lb:
+        half = la >> 1
+        if a[:half] == b[:half]:
+            i = half
+            while i < la and a[i] == b[i]:
+                i += 1
+            return 1 if a[i + 1 :] == b[i + 1 :] else 2
+        if a[half:] == b[half:]:
+            i = 0
+            while i < half and a[i] == b[i]:
+                i += 1
+            return 1 if a[i + 1 : half] == b[i + 1 : half] else 2
+        return 2
+    if la == lb + 1:
+        half = lb >> 1
+        if a[:half] == b[:half]:
+            i = half
+            while i < lb and a[i] == b[i]:
+                i += 1
+            return 1 if a[i + 1 :] == b[i:] else 2
+        if a[la - (lb - half) :] == b[half:]:
+            i = 0
+            while i < half and a[i] == b[i]:
+                i += 1
+            return 1 if a[i + 1 : half + 1] == b[i:half] else 2
+        return 2
+    if lb == la + 1:
+        half = la >> 1
+        if a[:half] == b[:half]:
+            i = half
+            while i < la and a[i] == b[i]:
+                i += 1
+            return 1 if a[i:] == b[i + 1 :] else 2
+        if a[half:] == b[lb - (la - half) :]:
+            i = 0
+            while i < half and a[i] == b[i]:
+                i += 1
+            return 1 if a[i:half] == b[i + 1 : half + 1] else 2
+        return 2
+    return 2
+
+
+def has_edit1_substring_match(
+    text: str,
+    left: str,
+    right: str,
+    left_len: int,
+    right_len: int,
+) -> bool:
+    """Return whether any substring of ``text`` is within 1 edit of ``left + right``.
+
+    Exact semi-global edit-distance ``<= 1`` check for wildcard-free strings where
+    ``pattern = left + right``. Any substring within one edit of ``pattern`` must
+    contain either ``left`` verbatim at its start or ``right`` verbatim at its end,
+    so locating exact occurrences with ``str.find`` and verifying the complementary
+    half with :func:`edit_distance_at_most_one_exact` is equivalent to a full
+    semi-global Myers scan.
+    """
+    text_len = len(text)
+    if text_len < left_len + right_len - 1:
+        return False
+
+    pos = text.find(left)
+    while pos != -1:
+        right_start = pos + left_len
+        if right_start + right_len - 1 <= text_len:
+            if (
+                right_start + right_len <= text_len
+                and edit_distance_at_most_one_exact(
+                    text[right_start : right_start + right_len], right
+                )
+                <= 1
+            ):
+                return True
+            if (
+                edit_distance_at_most_one_exact(
+                    text[right_start : right_start + right_len - 1], right
+                )
+                <= 1
+            ):
+                return True
+            if (
+                right_start + right_len + 1 <= text_len
+                and edit_distance_at_most_one_exact(
+                    text[right_start : right_start + right_len + 1], right
+                )
+                <= 1
+            ):
+                return True
+        pos = text.find(left, pos + 1)
+
+    pos = text.find(right)
+    while pos != -1:
+        if pos >= left_len - 1:
+            if (
+                pos >= left_len
+                and edit_distance_at_most_one_exact(text[pos - left_len : pos], left) <= 1
+            ):
+                return True
+            if edit_distance_at_most_one_exact(text[pos - left_len + 1 : pos], left) <= 1:
+                return True
+            if (
+                pos >= left_len + 1
+                and edit_distance_at_most_one_exact(text[pos - left_len - 1 : pos], left) <= 1
+            ):
+                return True
+        pos = text.find(right, pos + 1)
+
+    return False
+
+
 def make_barcode_rank_plot(barcode_counts: Mapping[str, int]) -> "Figure":
     """Create a barcode-rank plot from full-barcode counts.
 
