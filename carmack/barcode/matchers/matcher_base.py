@@ -2,10 +2,18 @@ from abc import ABC, abstractmethod
 from functools import lru_cache
 from typing import ClassVar, Literal
 
-from carmack.barcode.barcode_utils import edit_distance
+from carmack.barcode.barcode_utils import edit_distance, edit_distance_at_most_one_exact
 from carmack.barcode.extraction_dataclasses import BarcodeMatchAttempt
 from carmack.chemistry.chemistry_base import ChemistryBase
 from carmack.chemistry.read_component import ReadComponent, ReadComponentType
+
+
+@lru_cache(maxsize=4096)
+def _entry_edit1_halves(entry: str) -> tuple[str, str, int, int, bool]:
+    """Precompute left/right halves and wildcard-free status for exact edit-1 checks."""
+    length = len(entry)
+    half = length >> 1
+    return entry[:half], entry[half:], half, length - half, ("N" not in entry)
 
 
 @lru_cache(maxsize=4096)
@@ -76,6 +84,63 @@ def best_window(
 
     if min_start > max_start or read_len - min_start < min_len:
         return (False, -1, -1, max_errors + 1)
+
+    # Exact half-split fast path for max_errors == 1 without N wildcards: any window within
+    # 1 edit of entry must match either its left half at the start or its right half at the
+    # end, replacing per-character Myers bit-vector loops with C-level slice checks.
+    if max_errors == 1 and entry_len >= 4:
+        left, right, left_len, right_len, pure_entry = _entry_edit1_halves(entry)
+        if pure_entry:
+            max_end = min(read_len, max_start + max_len)
+            band = read[min_start:max_end]
+            if "N" not in band:
+                # Exact match returns the earliest valid start, matching the Myers loop order.
+                pos = band.find(entry)
+                if pos != -1 and pos <= max_start - min_start:
+                    start = min_start + pos
+                    return (True, start, start + entry_len, 0)
+                has_left = left in band
+                has_right = right in band
+                if not has_left and not has_right:
+                    return (False, -1, -1, 2)
+                best_dev = 2
+                best_sdist = 2
+                best_start = -1
+                best_end = -1
+                for start in range(min_start, max_start + 1):
+                    rem = read_len - start
+                    if rem < min_len:
+                        break
+                    hi_len = max_len if rem >= max_len else rem
+                    left_matched = has_left and read[start : start + left_len] == left
+                    for win_len in range(min_len, hi_len + 1):
+                        end = start + win_len
+                        if left_matched:
+                            dist = edit_distance_at_most_one_exact(
+                                read[start + left_len : end], right
+                            )
+                        elif has_right and read[end - right_len : end] == right:
+                            dist = edit_distance_at_most_one_exact(
+                                read[start : end - right_len], left
+                            )
+                        else:
+                            continue
+                        if dist > 1:
+                            continue
+                        dev = win_len - entry_len
+                        if dev < 0:
+                            dev = -dev
+                        sdist = start - expected_start
+                        if sdist < 0:
+                            sdist = -sdist
+                        if dev < best_dev or (dev == best_dev and sdist < best_sdist):
+                            best_dev = dev
+                            best_sdist = sdist
+                            best_start = start
+                            best_end = end
+                if best_start != -1:
+                    return (True, best_start, best_end, 1)
+                return (False, -1, -1, 2)
 
     if entry_len == 0:
         best_dist = max_errors + 1

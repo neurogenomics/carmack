@@ -4585,6 +4585,8 @@ class TestBestWindow:
             ("ACGTACGT", "", 2, 2, 0),
             ("ACGTACGT", "TTTTTTTT", 0, 2, 0),
             ("GGGGGGGG", "AAAA", 2, 4, 0),
+            ("TTAGGGGGC", "GGGG", 4, 1, 3),
+            ("AGGGGGGTAACTTCCA", "GGGG", 3, 1, 2),
         ],
     )
     def test_edge_and_wildcard_cases_match_reference(
@@ -4630,3 +4632,39 @@ class TestBestWindow:
             ).is_equal_to(
                 self._reference_best_window(read, entry, expected_start, max_errors, lower_bound)
             )
+
+    def test_has_edit1_substring_match_matches_myers(self) -> None:
+        from carmack.barcode.barcode_utils import (
+            has_bounded_substring_match_precomputed,
+            has_edit1_substring_match,
+            precompute_myers_masks,
+        )
+
+        rng = random.Random(2027)
+        alphabet = "ACGT"
+        for idx in range(2500):
+            pat_len = rng.choice([4, 5, 7, 8, 10, 12, 16])
+            pat = "".join(rng.choice(alphabet) for _ in range(pat_len))
+            text_len = rng.choice([0, 3, 8, 15, 30, 45])
+            text = "".join(rng.choice(alphabet) for _ in range(text_len))
+            if idx % 2 == 0 and text_len >= pat_len + 2:
+                pos = rng.randint(0, text_len - pat_len - 1)
+                chars = list(pat)
+                op = rng.randint(0, 4)
+                if op == 1:
+                    chars[rng.randrange(pat_len)] = rng.choice(alphabet)
+                elif op == 2:
+                    chars.pop(rng.randrange(pat_len))
+                elif op == 3:
+                    chars.insert(rng.randrange(pat_len + 1), rng.choice(alphabet))
+                elif op == 4:
+                    chars[rng.randrange(pat_len)] = rng.choice(alphabet)
+                    chars[rng.randrange(pat_len)] = rng.choice(alphabet)
+                mutated = "".join(chars)
+                text = text[:pos] + mutated + text[pos + len(mutated) :]
+            half = pat_len >> 1
+            expected = has_bounded_substring_match_precomputed(
+                text, precompute_myers_masks(pat), pat_len, 1
+            )
+            actual = has_edit1_substring_match(text, pat[:half], pat[half:], half, pat_len - half)
+            assert_that(actual).is_equal_to(expected)

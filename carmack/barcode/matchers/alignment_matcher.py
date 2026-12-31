@@ -7,6 +7,7 @@ from Bio.Align.substitution_matrices import Array
 
 from carmack.barcode.barcode_utils import (
     has_bounded_substring_match_precomputed,
+    has_edit1_substring_match,
     precompute_myers_masks,
 )
 from carmack.barcode.extraction_dataclasses import BarcodeMatchAttempt, MatchMethod
@@ -119,6 +120,20 @@ class AlignmentMatcher(MatcherBase):
             self._myers_masks,
             self._unindexed_barcodes,
         ) = self._build_pigeonhole_filter()
+        self._edit1_halves: dict[str, tuple[str, str, int, int]] = (
+            {
+                bc: (
+                    bc[: len(bc) >> 1],
+                    bc[len(bc) >> 1 :],
+                    len(bc) >> 1,
+                    len(bc) - (len(bc) >> 1),
+                )
+                for bc in self._myers_masks
+                if len(bc) >= 4
+            }
+            if self.max_errors == 1
+            else {}
+        )
 
         log.debug(
             f"AlignmentMatcher initialized for {self.component.name} with max_errors={self.max_errors}, {len(whitelist)} barcodes, score_threshold={self.score_threshold}"
@@ -396,17 +411,56 @@ class AlignmentMatcher(MatcherBase):
                 myers_masks = self._myers_masks
                 max_err = self.max_errors
                 unindexed_set = self._unindexed_barcodes
-                entries_to_align = [
-                    bc
-                    for bc in self._sorted_whitelist
-                    if bc in unindexed_set
-                    or (
-                        bc in seeded
-                        and has_bounded_substring_match_precomputed(
+                edit1_halves = self._edit1_halves
+                if max_err == 1 and edit1_halves:
+                    if not unindexed_set:
+                        entries_to_align = [
+                            bc
+                            for bc in sorted(seeded)
+                            if (
+                                has_edit1_substring_match(ext_region, *edit1_halves[bc])
+                                if bc in edit1_halves
+                                else has_bounded_substring_match_precomputed(
+                                    ext_region, myers_masks[bc], len(bc), 1
+                                )
+                            )
+                        ]
+                    else:
+                        entries_to_align = [
+                            bc
+                            for bc in self._sorted_whitelist
+                            if bc in unindexed_set
+                            or (
+                                bc in seeded
+                                and (
+                                    has_edit1_substring_match(ext_region, *edit1_halves[bc])
+                                    if bc in edit1_halves
+                                    else has_bounded_substring_match_precomputed(
+                                        ext_region, myers_masks[bc], len(bc), 1
+                                    )
+                                )
+                            )
+                        ]
+                elif not unindexed_set:
+                    entries_to_align = [
+                        bc
+                        for bc in sorted(seeded)
+                        if has_bounded_substring_match_precomputed(
                             ext_region, myers_masks[bc], len(bc), max_err
                         )
-                    )
-                ]
+                    ]
+                else:
+                    entries_to_align = [
+                        bc
+                        for bc in self._sorted_whitelist
+                        if bc in unindexed_set
+                        or (
+                            bc in seeded
+                            and has_bounded_substring_match_precomputed(
+                                ext_region, myers_masks[bc], len(bc), max_err
+                            )
+                        )
+                    ]
                 if not entries_to_align:
                     return []
 
